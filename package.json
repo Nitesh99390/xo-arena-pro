@@ -1,0 +1,15 @@
+{
+  "name": "xo-arena-pro",
+  "version": "4.0.0",
+  "private": true,
+  "description": "XO Arena Pro - Neon Speed Clash multiplayer Tic Tac Toe",
+  "scripts": {
+    "start": "node server.js",
+    "test": "DB_PATH=:memory: node --test tests.js"
+  },
+  "dependencies": {
+    "socket.io": "4.8.1",
+    "socket.io-client": "4.8.1",
+    "lottie-web": "5.12.2"
+  }
+}

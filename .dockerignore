@@ -1,0 +1,10 @@
+.git
+.env
+node_modules
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.zip
+README.md
+Caddyfile.example
