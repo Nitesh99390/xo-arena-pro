@@ -1,8 +1,14 @@
 # XO Arena Pro — Neon Speed Clash
 
-Unified multiplayer Tic Tac Toe with 15-second turn clock, speed average tie-breaker,
-Minimax AI, Pass & Play, Lottie animations, confetti, Web Audio SFX, SQLite stats,
-and automated daily verified backups.
+Studio-style arcade Tic Tac Toe for phones: 15-second Speed Clash (faster player wins
+a full board), Infinity Mode (only your last 3 marks stay), online quick play and
+private rooms, Minimax AI, Pass & Play, VS Clash intro, quick emotes, nickname +
+avatar profiles, trophy ranks (Bronze → Neon Master) with win streaks, a global
+leaderboard, 4 arena themes, layered Web Audio SFX + haptics, an installable PWA,
+SQLite stats and automated daily verified backups.
+
+Static assets are served as `/file?v=<content hash>` (cached forever); `index.html`
+and `sw.js` always revalidate, so phones never mix stale CSS with new JS.
 
 ## Quick Start (Oracle VPS / Linux with Docker)
 
@@ -23,3 +29,9 @@ PORT=8090 bash xo-arena-pro.sh
 - Game: `http://127.0.0.1:8090`
 - Stats: `http://127.0.0.1:8090/stats`
 - Health: `http://127.0.0.1:8090/health`
+- Leaderboard (top 25): `http://127.0.0.1:8090/leaderboard`
+
+## Development
+- Tests (Node 24+ for `node:sqlite`): `DB_PATH=:memory: npm test`
+- After changing any file, regenerate the one-shot installer:
+  `node tools/sync-installer.js` (`--check` fails if it is stale).

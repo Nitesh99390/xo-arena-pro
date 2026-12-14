@@ -24,8 +24,9 @@
     return (ms / 1000).toFixed(2) + "s";
   }
 
-  function sync(remaining) {
-    onlineDeadline = performance.now() + Math.max(0, Number(remaining) || 0);
+  // `grace` is the VS-intro delay before the server clock starts.
+  function sync(remaining, grace = 0) {
+    onlineDeadline = performance.now() + Math.max(0, Number(remaining) || 0) + Math.max(0, Number(grace) || 0);
   }
 
   function setWarn(on) {
@@ -76,9 +77,9 @@
     const { game, mode, ready } = current;
     if (!ready || !game.speed?.active || game.result) return;
 
-    const left = mode === "online"
+    const left = Math.min(Speed.LIMIT, mode === "online"
       ? Math.max(0, onlineDeadline - now)
-      : Speed.remaining(game, now);
+      : Speed.remaining(game, now));
 
     setRing(Math.max(0, Math.min(1, left / Speed.LIMIT)));
     setText((Math.ceil(left / 100) / 10).toFixed(1));
@@ -165,17 +166,15 @@
     if (!won) icon = result.winner === "O" ? "lose" : "loseX";
     $("victoryIcon").innerHTML = ICONS[icon];
 
-    const names = mode === "local"
-      ? { X: "Player 1", O: "Player 2" }
-      : mode === "ai" ? { X: "You", O: "Computer" }
-      : { X: mySymbol === "X" ? "You" : "Rival", O: mySymbol === "O" ? "You" : "Rival" };
+    const names = typeof SpeedUI.names === "function"
+      ? SpeedUI.names()
+      : { X: "Player 1", O: "Player 2" };
 
     $("victoryTitle").textContent =
       mode === "local" ? names[result.winner] + " wins" :
-      won ? "You win" :
-      mode === "ai" ? "Computer wins" : "Rival wins";
+      won ? "You win" : names[result.winner] + " wins";
 
-    const reasons = { classic: "Three in a row", speed: "Won on speed", timeout: "Won on time" };
+    const reasons = { classic: game.infinity ? "Infinity line" : "Three in a row", speed: "Won on speed", timeout: "Won on time" };
     $("victoryReason").textContent = reasons[result.reason] || "Match over";
 
     let detail = "";
@@ -233,7 +232,7 @@
     } catch {}
   }
 
-  window.SpeedUI = { render, stop, sync, playBars, onWarn: null, _bars: null };
+  window.SpeedUI = { render, stop, sync, playBars, onWarn: null, names: null, _bars: null };
   loadStats();
   setInterval(loadStats, 60000);
 })();

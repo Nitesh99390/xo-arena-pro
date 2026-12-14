@@ -137,14 +137,30 @@ cat > public/engine.js <<'ENGINE'
     [2, 4, 6]
   ];
 
-  function createGame() {
-    return {
+  // Infinity Mode: each player keeps at most this many marks on the board.
+  const INFINITY_LIMIT = 3;
+
+  function createGame(options = {}) {
+    const game = {
       board: Array(9).fill(""),
       turn: "X",
       round: 1,
       result: null,
       scores: { X: 0, O: 0, D: 0 }
     };
+    if (options.infinity) {
+      game.infinity = true;
+      game.queue = { X: [], O: [] };
+    }
+    return game;
+  }
+
+  // Index of the mark that will vanish when `player` places their next mark,
+  // or -1 when nothing will be removed.
+  function fading(game, player = game?.turn) {
+    if (!game?.infinity || game.result || !game.queue) return -1;
+    const queue = game.queue[player];
+    return queue && queue.length >= INFINITY_LIMIT ? queue[0] : -1;
   }
 
   function winner(board) {
@@ -167,6 +183,15 @@ cat > public/engine.js <<'ENGINE'
     if (!Number.isInteger(index) || index < 0 || index > 8) return false;
     if (game.board[index] !== "") return false;
 
+    if (game.infinity) {
+      if (!game.queue) game.queue = { X: [], O: [] };
+      const queue = game.queue[player];
+      while (queue.length >= INFINITY_LIMIT) {
+        game.board[queue.shift()] = "";
+      }
+      queue.push(index);
+    }
+
     game.board[index] = player;
     const result = winner(game.board);
 
@@ -184,6 +209,7 @@ cat > public/engine.js <<'ENGINE'
     game.result = null;
     game.round++;
     game.turn = alternate && game.round % 2 === 0 ? "O" : "X";
+    if (game.infinity) game.queue = { X: [], O: [] };
   }
 
   function available(board) {
@@ -221,7 +247,85 @@ cat > public/engine.js <<'ENGINE'
     return best;
   }
 
-  function computerMove(original, difficulty = "hard") {
+  // ---------- Infinity Mode AI ----------
+  // The game tree never ends, so search a bounded number of plies and let the
+  // queues decide which marks disappear.
+  function place(board, queues, player, index) {
+    const nextBoard = [...board];
+    const nextQueues = { X: [...queues.X], O: [...queues.O] };
+    const queue = nextQueues[player];
+    while (queue.length >= INFINITY_LIMIT) nextBoard[queue.shift()] = "";
+    queue.push(index);
+    nextBoard[index] = player;
+    return { board: nextBoard, queues: nextQueues };
+  }
+
+  function infinitySearch(board, queues, player, depth, cache) {
+    const result = winner(board);
+    if (result && result.winner !== "D") {
+      return result.winner === "O" ? 100 + depth : -100 - depth;
+    }
+    if (depth === 0) return 0;
+
+    const key = board.map(v => v || "-").join("") + queues.X.join("") + "|" + queues.O.join("") + player + depth;
+    if (cache.has(key)) return cache.get(key);
+
+    const maximizing = player === "O";
+    let best = maximizing ? -Infinity : Infinity;
+    for (const index of available(board)) {
+      const next = place(board, queues, player, index);
+      const score = infinitySearch(next.board, next.queues, maximizing ? "X" : "O", depth - 1, cache);
+      best = maximizing ? Math.max(best, score) : Math.min(best, score);
+      if (maximizing ? best > 100 : best < -100) break;
+    }
+    cache.set(key, best);
+    return best;
+  }
+
+  function infinityMove(board, queues, difficulty) {
+    const free = available(board);
+    if (!free.length) return null;
+    if (difficulty === "easy") return random(free);
+
+    const wins = player => free.filter(index => {
+      const next = place(board, queues, player, index);
+      const result = winner(next.board);
+      return result && result.winner === player;
+    });
+
+    if (difficulty === "medium") {
+      const own = wins("O");
+      if (own.length) return own[0];
+      const block = wins("X");
+      if (block.length && Math.random() < 0.85) return block[0];
+      if (!board[4] && Math.random() < 0.7) return 4;
+      return random(free);
+    }
+
+    // Open boards branch widely: search a little shallower to stay well
+    // under a frame budget on budget phones.
+    const depth = free.length >= 7 ? 3 : 5;
+    const cache = new Map();
+    let bestScore = -Infinity;
+    let choices = [];
+    for (const index of free) {
+      const next = place(board, queues, "O", index);
+      const score = infinitySearch(next.board, next.queues, "X", depth, cache);
+      if (score > bestScore) {
+        bestScore = score;
+        choices = [index];
+      } else if (score === bestScore) {
+        choices.push(index);
+      }
+    }
+    return random(choices);
+  }
+
+  function computerMove(original, difficulty = "hard", options = {}) {
+    if (options.queues) {
+      if (winner(original)) return null;
+      return infinityMove([...original], options.queues, difficulty);
+    }
     const board = [...original];
     const free = available(board);
     if (!free.length || winner(board)) return null;
@@ -264,7 +368,9 @@ cat > public/engine.js <<'ENGINE'
 
   return {
     LINES,
+    INFINITY_LIMIT,
     createGame,
+    fading,
     winner,
     move,
     nextRound,
@@ -297,9 +403,10 @@ cat > public/speed.js <<'SPEED'
     };
   }
 
-  function start(game, now) {
+  // `grace` delays the first clock (e.g. while the VS intro plays).
+  function start(game, now, grace = 0) {
     game.speed = create();
-    game.speed.started = now;
+    game.speed.started = now + Math.max(0, grace);
     game.speed.active = true;
     return game;
   }
@@ -318,6 +425,12 @@ cat > public/speed.js <<'SPEED'
 
   function remaining(game, now) {
     return Math.max(0, LIMIT - elapsed(game, now));
+  }
+
+  // Milliseconds until the clock starts running (intro grace), else 0.
+  function pending(game, now) {
+    if (!game.speed?.active || game.speed.started === null) return 0;
+    return Math.max(0, game.speed.started - now);
   }
 
   function compare(speed) {
@@ -393,6 +506,11 @@ cat > public/speed.js <<'SPEED'
       return { accepted: false, changed: false };
     }
 
+    // No moves while the intro grace is still running.
+    if (pending(game, now) > 0) {
+      return { accepted: false, changed: false };
+    }
+
     if (timeout(game, now)) {
       return { accepted: false, changed: true };
     }
@@ -437,6 +555,7 @@ cat > public/speed.js <<'SPEED'
     average,
     elapsed,
     remaining,
+    pending,
     compare
   };
 });
@@ -454,6 +573,8 @@ cat > database.js <<'DATABASE'
 const { DatabaseSync } = require("node:sqlite");
 const fs = require("node:fs");
 const path = require("node:path");
+
+const Ranks = require("./public/ranks.js");
 
 const filename = process.env.DB_PATH || ":memory:";
 
@@ -486,14 +607,49 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS matches_created ON matches(created_at DESC);
   CREATE INDEX IF NOT EXISTS matches_reason ON matches(reason);
+
+  CREATE TABLE IF NOT EXISTS players (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    avatar INTEGER NOT NULL DEFAULT 0,
+    trophies INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    matches INTEGER NOT NULL DEFAULT 0,
+    streak INTEGER NOT NULL DEFAULT 0,
+    best_streak INTEGER NOT NULL DEFAULT 0,
+    speed_total_ms REAL NOT NULL DEFAULT 0,
+    speed_moves INTEGER NOT NULL DEFAULT 0,
+    best_avg_ms REAL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS players_rank ON players(trophies DESC, wins DESC);
 `);
+
+// ------------------------------------------------------------
+// Safe, additive migrations for databases created by older builds.
+// Only ADD COLUMN with defaults: existing rows and readers keep working.
+// ------------------------------------------------------------
+function addColumn(table, column, definition) {
+  const columns = db.prepare("PRAGMA table_info(" + table + ")").all().map(c => c.name);
+  if (!columns.includes(column)) {
+    db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+  }
+}
+
+addColumn("matches", "mode", "TEXT NOT NULL DEFAULT 'speed'");
+addColumn("matches", "x_player", "TEXT");
+addColumn("matches", "o_player", "TEXT");
 
 const insert = db.prepare(`
   INSERT INTO matches (
     id, created_at, round_number, winner, reason,
-    x_average, o_average, x_moves, o_moves, board_json, history_json
+    x_average, o_average, x_moves, o_moves, board_json, history_json,
+    mode, x_player, o_player
   )
-  VALUES (?,?,?,?,?,?,?,?,?,?,?)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(id) DO NOTHING
 `);
 
@@ -506,12 +662,46 @@ const statistics = db.prepare(`
   FROM matches
 `);
 
+const selectPlayer = db.prepare("SELECT * FROM players WHERE id = ?");
+
+const createPlayer = db.prepare(`
+  INSERT INTO players (id, name, avatar, created_at, updated_at)
+  VALUES (?,?,?,?,?)
+  ON CONFLICT(id) DO NOTHING
+`);
+
+const renamePlayer = db.prepare(`
+  UPDATE players SET name = ?, avatar = ?, updated_at = ?
+  WHERE id = ? AND (name != ? OR avatar != ?)
+`);
+
+const updatePlayer = db.prepare(`
+  UPDATE players SET
+    name = ?, avatar = ?, trophies = ?, wins = ?, losses = ?, matches = ?,
+    streak = ?, best_streak = ?, speed_total_ms = ?, speed_moves = ?,
+    best_avg_ms = ?, updated_at = ?
+  WHERE id = ?
+`);
+
+const topPlayers = db.prepare(`
+  SELECT name, avatar, trophies, wins, losses, matches, streak, best_streak,
+         best_avg_ms, speed_total_ms, speed_moves
+  FROM players
+  WHERE matches > 0
+  ORDER BY trophies DESC, wins DESC, COALESCE(best_avg_ms, 1e12) ASC, created_at ASC
+  LIMIT ?
+`);
+
 function average(values) {
   if (!values.length) return null;
   return values.reduce((a, b) => a + b, 0) / values.length;
 }
 
-function save(id, game) {
+function sum(values) {
+  return values.reduce((a, b) => a + b, 0);
+}
+
+function insertMatch(id, game, xPlayer = null, oPlayer = null) {
   if (!game.result) {
     throw new Error("Unfinished match");
   }
@@ -526,8 +716,107 @@ function save(id, game) {
     game.speed.X.length,
     game.speed.O.length,
     JSON.stringify(game.board),
-    JSON.stringify(game.speed.history)
+    JSON.stringify(game.speed.history),
+    game.infinity ? "infinity" : "speed",
+    xPlayer,
+    oPlayer
   );
+}
+
+// Backwards-compatible: store a finished match without player stats.
+function save(id, game) {
+  return insertMatch(id, game);
+}
+
+function publicPlayer(row) {
+  if (!row) return null;
+  const avgMs = row.speed_moves > 0 ? row.speed_total_ms / row.speed_moves : null;
+  return {
+    name: row.name,
+    avatar: row.avatar,
+    trophies: row.trophies,
+    wins: row.wins,
+    losses: row.losses,
+    matches: row.matches,
+    streak: row.streak,
+    bestStreak: row.best_streak,
+    avgMs: avgMs === null ? null : Math.round(avgMs),
+    bestAvgMs: row.best_avg_ms === null || row.best_avg_ms === undefined ? null : Math.round(row.best_avg_ms),
+    tier: Ranks.tier(row.trophies).id
+  };
+}
+
+function getPlayer(id) {
+  return publicPlayer(selectPlayer.get(id));
+}
+
+// Keep a returning player's name/avatar fresh. Never creates rows:
+// players are created only when they finish an online match.
+function touchPlayer(id, name, avatar) {
+  renamePlayer.run(name, avatar, Date.now(), id, name, avatar);
+  return getPlayer(id);
+}
+
+function applyResult(player, symbol, game) {
+  const now = Date.now();
+  createPlayer.run(player.id, player.name, player.avatar, now, now);
+  const row = selectPlayer.get(player.id);
+
+  const won = game.result.winner === symbol;
+  const delta = Ranks.reward(won, row.streak);
+  const times = game.speed[symbol] || [];
+  const matchAvg = times.length >= 3 ? average(times) : null;
+
+  const next = {
+    trophies: Math.max(0, row.trophies + delta),
+    wins: row.wins + (won ? 1 : 0),
+    losses: row.losses + (won ? 0 : 1),
+    matches: row.matches + 1,
+    streak: won ? row.streak + 1 : 0,
+    speedTotal: row.speed_total_ms + sum(times),
+    speedMoves: row.speed_moves + times.length
+  };
+  const bestStreak = Math.max(row.best_streak, next.streak);
+  const bestAvg = matchAvg === null
+    ? row.best_avg_ms
+    : row.best_avg_ms === null ? matchAvg : Math.min(row.best_avg_ms, matchAvg);
+
+  updatePlayer.run(
+    player.name, player.avatar, next.trophies, next.wins, next.losses, next.matches,
+    next.streak, bestStreak, next.speedTotal, next.speedMoves, bestAvg, now, player.id
+  );
+
+  return { delta: next.trophies - row.trophies, won, player: getPlayer(player.id) };
+}
+
+// Store a finished online match and update both players' trophies in one
+// transaction. Player stats change only if the match row is new, so a retry
+// can never double-count. `players` is { X: {id,name,avatar} | null, O: ... }.
+function record(id, game, players = {}) {
+  const x = players.X || null;
+  const o = players.O || null;
+  // The same person on both sides (two tabs) never earns trophies.
+  const rated = Boolean(x && o && x.id !== o.id);
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = insertMatch(id, game, x?.id || null, o?.id || null);
+    const rewards = {};
+    if (result.changes === 1 && rated) {
+      rewards.X = applyResult(x, "X", game);
+      rewards.O = applyResult(o, "O", game);
+    }
+    db.exec("COMMIT");
+    return { changes: result.changes, rewards };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
+}
+
+function leaderboard(limit = 25) {
+  const count = Math.max(1, Math.min(100, Number(limit) || 25));
+  return topPlayers.all(count).map((row, index) => ({ rank: index + 1, ...publicPlayer(row) }));
 }
 
 function stats() {
@@ -544,7 +833,7 @@ function close() {
   } catch {}
 }
 
-module.exports = { save, stats, health, close };
+module.exports = { save, record, getPlayer, touchPlayer, leaderboard, stats, health, close };
 DATABASE
 
 cat > backup.js <<'BACKUP'
@@ -648,11 +937,17 @@ const { Server } = require("socket.io");
 
 const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
+const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
 
 const PUBLIC = path.join(__dirname, "public");
 const MAX_ROOMS = 500;
 const ROOM_TIMEOUT = 30 * 60 * 1000;
+// The VS intro plays for ~1.2s; the first turn clock waits for it.
+const INTRO_MS = 1300;
+const EMOTE_GAP_MS = 800;
+const EMOTE_BURST = 5;
+const EMOTE_WINDOW_MS = 10000;
 
 const clock = () => performance.now();
 
@@ -662,6 +957,8 @@ const waiting = new Set();
 let storageHealthy = true;
 let statsCache = null;
 let statsUpdated = 0;
+let boardCache = null;
+let boardUpdated = 0;
 
 const files = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -669,20 +966,123 @@ const files = new Map([
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/engine.js", ["engine.js", "text/javascript; charset=utf-8"]],
   ["/speed.js", ["speed.js", "text/javascript; charset=utf-8"]],
+  ["/ranks.js", ["ranks.js", "text/javascript; charset=utf-8"]],
+  ["/fx.js", ["fx.js", "text/javascript; charset=utf-8"]],
+  ["/sound.js", ["sound.js", "text/javascript; charset=utf-8"]],
   ["/speed-ui.js", ["speed-ui.js", "text/javascript; charset=utf-8"]],
   ["/game.js", ["game.js", "text/javascript; charset=utf-8"]],
+  ["/sw.js", ["sw.js", "text/javascript; charset=utf-8"]],
   ["/manifest.webmanifest", ["manifest.webmanifest", "application/manifest+json; charset=utf-8"]],
   ["/icon.svg", ["icon.svg", "image/svg+xml"]],
   ["/icon-192.png", ["icon-192.png", "image/png"]],
   ["/icon-512.png", ["icon-512.png", "image/png"]]
 ]);
 
+// ------------------------------------------------------------
+// Static assets: loaded once, content-hashed, cache-busted.
+// index.html references every asset as /file?v=<hash>, so a new deploy
+// always changes the URL and phones can never mix old CSS with new JS.
+// ------------------------------------------------------------
+const NO_STORE = new Set(["/socket.io", "/health", "/stats", "/leaderboard"]);
+const assets = new Map();
+let BUILD = "dev";
+
+function hash(content) {
+  return crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
+}
+
+function loadAssets() {
+  assets.clear();
+  const versions = new Map();
+  for (const [route, [name, type]] of files) {
+    if (route === "/" || route === "/index.html" || route === "/sw.js") continue;
+    const content = fs.readFileSync(path.join(PUBLIC, name));
+    const version = hash(content);
+    versions.set(route, version);
+    assets.set(route, { content, type, version, etag: '"' + version + '"' });
+  }
+
+  BUILD = hash([...versions.entries()].map(e => e.join("=")).join("&"));
+
+  const html = fs.readFileSync(path.join(PUBLIC, "index.html"), "utf8")
+    .replace(/(\b(?:href|src)=")(\/[a-z0-9.-]+\.(?:css|js|svg|png|webmanifest))(")/gi, (all, start, route, end) =>
+      versions.has(route) ? start + route + "?v=" + versions.get(route) + end : all)
+    .replace(/__BUILD__/g, BUILD);
+  const page = Buffer.from(html);
+  const pageEntry = { content: page, type: files.get("/")[1], version: BUILD, etag: '"' + hash(page) + '"' };
+  assets.set("/", pageEntry);
+  assets.set("/index.html", pageEntry);
+
+  // The service worker gets the build id and the exact versioned URLs to precache.
+  const precache = ["/", ...[...versions.entries()]
+    .filter(([route]) => !/\.png$/.test(route))
+    .map(([route, version]) => route + "?v=" + version)];
+  const worker = Buffer.from(
+    fs.readFileSync(path.join(PUBLIC, "sw.js"), "utf8")
+      .replace("__BUILD__", BUILD)
+      .replace('"__PRECACHE__"', JSON.stringify(precache))
+  );
+  assets.set("/sw.js", { content: worker, type: files.get("/sw.js")[1], version: BUILD, etag: '"' + hash(worker) + '"' });
+}
+
+loadAssets();
+
+// ------------------------------------------------------------
+// Player profiles
+// ------------------------------------------------------------
+// The client keeps a random secret token; only its hash is stored, so nobody
+// can claim another player's trophies from what the server ever reveals.
+function readProfile(value) {
+  if (!value || typeof value !== "object") return null;
+  const name = Ranks.cleanName(value.name) || "Player";
+  const avatar = Ranks.cleanAvatar(value.avatar);
+  const token = typeof value.token === "string" && /^[a-f0-9]{32,64}$/i.test(value.token)
+    ? value.token.toLowerCase()
+    : null;
+  return {
+    id: token ? crypto.createHash("sha256").update("xo-player:" + token).digest("hex") : null,
+    name,
+    avatar
+  };
+}
+
+function setProfile(socket, value) {
+  const profile = readProfile(value);
+  if (!profile) return socket.data.profile;
+  socket.data.profile = profile;
+  if (profile.id) {
+    try {
+      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar);
+      socket.data.trophies = stored ? stored.trophies : 0;
+      socket.emit("profile", stored || null);
+    } catch {}
+  }
+  return profile;
+}
+
+function seat(socket) {
+  const profile = socket.data.profile;
+  return {
+    name: profile?.name || "Player",
+    avatar: profile?.avatar ?? 0,
+    trophies: socket.data.trophies || 0,
+    tier: Ranks.tier(socket.data.trophies || 0).id
+  };
+}
+
 function commitResult(room, game) {
+  let rewards = null;
   if (game.result) {
     try {
-      Database.save(room.sessionId + ":" + game.round, game);
+      const players = {};
+      for (const symbol of ["X", "O"]) {
+        const profile = room.profiles[symbol];
+        players[symbol] = profile?.id ? profile : null;
+      }
+      rewards = Database.record(room.sessionId + ":" + game.round, game, players).rewards;
       storageHealthy = true;
       statsCache = null;
+      boardCache = null;
     } catch (error) {
       storageHealthy = false;
       console.error("Unable to store match:", error.message);
@@ -691,6 +1091,19 @@ function commitResult(room, game) {
     }
   }
   room.game = game;
+
+  if (rewards) {
+    for (const symbol of ["X", "O"]) {
+      const reward = rewards[symbol];
+      if (!reward) continue;
+      room.seats[symbol].trophies = reward.player.trophies;
+      room.seats[symbol].tier = reward.player.tier;
+      const player = io.sockets.sockets.get(room.players[symbol]);
+      if (!player) continue;
+      player.data.trophies = reward.player.trophies;
+      player.emit("reward", { round: game.round, delta: reward.delta, won: reward.won, profile: reward.player });
+    }
+  }
   return true;
 }
 
@@ -728,6 +1141,23 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ status: healthy ? "online" : "degraded" }));
   }
 
+  if (pathname === "/leaderboard") {
+    try {
+      if (!boardCache || Date.now() - boardUpdated > 10000) {
+        boardCache = Database.leaderboard(25);
+        boardUpdated = Date.now();
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      });
+      return res.end(JSON.stringify({ players: boardCache, updated: boardUpdated }));
+    } catch {
+      res.writeHead(503, { "Cache-Control": "no-store" });
+      return res.end("Leaderboard unavailable");
+    }
+  }
+
   if (pathname === "/stats") {
     try {
       if (!statsCache || Date.now() - statsUpdated > 30000) {
@@ -748,37 +1178,48 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  let file;
-  let type;
-
   if (pathname === "/lottie.js") {
-    file = path.join(
+    const file = path.join(
       __dirname,
       "node_modules/lottie-web/build/player/lottie_light.min.js"
     );
-    type = "text/javascript; charset=utf-8";
-  } else {
-    const entry = files.get(pathname);
-    if (!entry) {
-      res.writeHead(404);
-      return res.end("Not found");
-    }
-    file = path.join(PUBLIC, entry[0]);
-    type = entry[1];
+    return fs.readFile(file, (error, content) => {
+      if (error) {
+        console.error("Unable to serve:", pathname);
+        res.writeHead(500);
+        return res.end("File unavailable");
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Cache-Control": "no-cache"
+      });
+      res.end(req.method === "HEAD" ? undefined : content);
+    });
   }
 
-  fs.readFile(file, (error, content) => {
-    if (error) {
-      console.error("Unable to serve:", pathname);
-      res.writeHead(500);
-      return res.end("File unavailable");
-    }
-    res.writeHead(200, {
-      "Content-Type": type,
-      "Cache-Control": "no-cache"
-    });
-    res.end(req.method === "HEAD" ? undefined : content);
-  });
+  const asset = assets.get(pathname);
+  if (!asset) {
+    res.writeHead(404);
+    return res.end("Not found");
+  }
+
+  // A URL carrying the current content hash can be cached forever; anything
+  // else (the page, the service worker, an old ?v=) must revalidate.
+  const search = new URL(req.url, "http://localhost").searchParams;
+  const immutable = search.get("v") === asset.version && pathname !== "/" && pathname !== "/index.html" && pathname !== "/sw.js";
+  const headers = {
+    "Content-Type": asset.type,
+    "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
+    "ETag": asset.etag
+  };
+  if (pathname === "/sw.js") headers["Service-Worker-Allowed"] = "/";
+
+  if (req.headers["if-none-match"] === asset.etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : asset.content);
 });
 
 // ------------------------------------------------------------
@@ -805,15 +1246,18 @@ function generateCode() {
 }
 
 function snapshot(room) {
+  const now = clock();
+  const active = Boolean(room.game.speed?.active);
   return {
     code: room.code,
     game: room.game,
-    remainingMs: room.game.speed?.active
-      ? Speed.remaining(room.game, clock())
-      : 0,
+    remainingMs: active ? Speed.remaining(room.game, now) : 0,
+    graceMs: active ? Math.round(Speed.pending(room.game, now)) : 0,
     ready: Boolean(room.players.O),
     rematch: [...room.rematch],
-    quick: room.quick
+    quick: room.quick,
+    infinity: Boolean(room.game.infinity),
+    players: room.seats
   };
 }
 
@@ -825,15 +1269,18 @@ function assign(socket, room, symbol) {
   socket.data.code = room.code;
   socket.data.symbol = symbol;
   room.players[symbol] = socket.id;
+  room.profiles[symbol] = socket.data.profile || null;
+  room.seats[symbol] = seat(socket);
   socket.join(room.code);
   socket.emit("assigned", {
     code: room.code,
     symbol,
-    quick: room.quick
+    quick: room.quick,
+    infinity: Boolean(room.game.infinity)
   });
 }
 
-function createRoom(socket, quick = false) {
+function createRoom(socket, quick = false, infinity = false) {
   if (rooms.size >= MAX_ROOMS) {
     socket.emit("notice", "Server is busy. Try again.");
     return null;
@@ -842,11 +1289,14 @@ function createRoom(socket, quick = false) {
   const room = {
     code: generateCode(),
     sessionId: crypto.randomUUID(),
-    game: XO.createGame(),
+    game: XO.createGame({ infinity }),
     players: { X: null, O: null },
+    profiles: { X: null, O: null },
+    seats: { X: null, O: null },
     rematch: new Set(),
     quick,
-    updated: Date.now()
+    updated: Date.now(),
+    emotes: new Map()
   };
 
   rooms.set(room.code, room);
@@ -864,7 +1314,7 @@ function joinRoom(socket, room) {
 
   waiting.delete(room.code);
   assign(socket, room, "O");
-  Speed.start(room.game, clock());
+  Speed.start(room.game, clock(), INTRO_MS);
   room.updated = Date.now();
   broadcast(room);
   return true;
@@ -916,13 +1366,24 @@ io.on("connection", socket => {
     return true;
   }
 
-  socket.on("create", () => {
-    if (!allowed() || socket.data.code) return;
-    createRoom(socket, false);
+  // Clients send { token, name, avatar } on connect so Home can show
+  // server-verified trophies, and again with create/join/quick.
+  socket.on("hello", profile => {
+    if (!allowed()) return;
+    setProfile(socket, profile);
   });
 
-  socket.on("join", code => {
+  socket.on("create", options => {
     if (!allowed() || socket.data.code) return;
+    setProfile(socket, options?.profile);
+    createRoom(socket, false, Boolean(options?.infinity));
+  });
+
+  socket.on("join", payload => {
+    if (!allowed() || socket.data.code) return;
+    // Older clients send the bare code string.
+    const code = typeof payload === "string" ? payload : payload?.code;
+    if (payload && typeof payload === "object") setProfile(socket, payload.profile);
     if (typeof code !== "string" || !/^[A-F0-9]{8}$/i.test(code)) {
       socket.emit("notice", "Invalid room code.");
       return;
@@ -935,17 +1396,45 @@ io.on("connection", socket => {
     joinRoom(socket, room);
   });
 
-  socket.on("quick", () => {
+  socket.on("quick", options => {
     if (!allowed() || socket.data.code) return;
+    setProfile(socket, options?.profile);
+    const infinity = Boolean(options?.infinity);
     for (const code of waiting) {
       const room = rooms.get(code);
-      if (room && room.quick && !room.players.O) {
-        joinRoom(socket, room);
-        return;
+      if (!room || !room.quick || room.players.O) {
+        waiting.delete(code);
+        continue;
       }
-      waiting.delete(code);
+      // Only pair players who picked the same mode.
+      if (Boolean(room.game.infinity) !== infinity) continue;
+      joinRoom(socket, room);
+      return;
     }
-    createRoom(socket, true);
+    createRoom(socket, true, infinity);
+  });
+
+  // Quick emotes: validated, rate limited per player, relayed to the rival.
+  socket.on("emote", (index, acknowledge) => {
+    const reply = ok => { if (typeof acknowledge === "function") acknowledge({ ok }); };
+    if (!allowed()) return reply(false);
+
+    const room = rooms.get(socket.data.code);
+    const symbol = socket.data.symbol;
+    if (!room || !room.players.O || room.players[symbol] !== socket.id) return reply(false);
+    if (!Number.isInteger(index) || index < 0 || index >= Ranks.EMOTES.length) return reply(false);
+
+    const now = Date.now();
+    const recent = (room.emotes.get(symbol) || []).filter(t => now - t < EMOTE_WINDOW_MS);
+    if ((recent.length && now - recent[recent.length - 1] < EMOTE_GAP_MS) || recent.length >= EMOTE_BURST) {
+      room.emotes.set(symbol, recent);
+      return reply(false);
+    }
+    recent.push(now);
+    room.emotes.set(symbol, recent);
+
+    socket.to(room.code).emit("emote", { symbol, index });
+    reply(true);
   });
 
   socket.on("move", (payload, acknowledge) => {
@@ -1120,7 +1609,7 @@ info "[6/9] Creating premium Neon Speed Clash interface..."
 
 cat > public/index.html <<'HTML'
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="ice">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -1132,7 +1621,15 @@ cat > public/index.html <<'HTML'
   <meta name="apple-mobile-web-app-title" content="XO Arena">
   <meta name="description" content="Tic tac toe on a 15-second clock. Play online, with a friend or against the computer.">
   <title>XO Arena Pro</title>
-<meta name="claude:search" content="A mobile tic tac toe game on a 15-second clock. Tap a square to place your mark against the computer at three levels or pass the phone to a friend. If nobody gets three in a row, the faster player wins. Neon ice-blue X and pink O on a deep violet arena with a glowing timer ring around the board.">
+  <meta name="claude:search" content="A mobile arcade tic tac toe game on a 15-second clock. Play online with a nickname, avatar and trophy rank, against the computer or pass the phone. Infinity Mode keeps only three marks per player. Four arena themes, quick emotes, and a global leaderboard.">
+  <meta name="xo-build" content="__BUILD__">
+  <script>
+    // Apply the saved theme before first paint: no flash, no layout shift.
+    try {
+      var t = localStorage.getItem("xo-theme");
+      if (t === "gold" || t === "crimson" || t === "emerald") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
@@ -1140,6 +1637,9 @@ cat > public/index.html <<'HTML'
   <script defer src="/engine.js"></script>
   <script defer src="/socket.io/socket.io.js"></script>
   <script defer src="/speed.js"></script>
+  <script defer src="/ranks.js"></script>
+  <script defer src="/fx.js"></script>
+  <script defer src="/sound.js"></script>
   <script defer src="/speed-ui.js"></script>
   <script defer src="/game.js"></script>
 </head>
@@ -1147,33 +1647,34 @@ cat > public/index.html <<'HTML'
   <!-- Shared gradients for every X and O on the page -->
   <svg class="defs" aria-hidden="true" focusable="false">
     <defs>
+      <!-- Stop colours come from the theme's CSS variables -->
       <linearGradient id="gx" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#e9fffd"/>
-        <stop offset=".3" stop-color="#6ffbee"/>
-        <stop offset=".75" stop-color="#20c9d6"/>
-        <stop offset="1" stop-color="#1497b8"/>
+        <stop class="x1" offset="0"/>
+        <stop class="x2" offset=".3"/>
+        <stop class="x3" offset=".75"/>
+        <stop class="x4" offset="1"/>
       </linearGradient>
       <linearGradient id="go" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#fff0f8"/>
-        <stop offset=".3" stop-color="#ff86c0"/>
-        <stop offset=".75" stop-color="#f2388f"/>
-        <stop offset="1" stop-color="#b81d6c"/>
+        <stop class="o1" offset="0"/>
+        <stop class="o2" offset=".3"/>
+        <stop class="o3" offset=".75"/>
+        <stop class="o4" offset="1"/>
       </linearGradient>
       <linearGradient id="gv" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="#fff6cc"/>
         <stop offset=".45" stop-color="#ffd447"/>
         <stop offset="1" stop-color="#ff9d2e"/>
       </linearGradient>
-      <radialGradient id="glowx"><stop offset="0" stop-color="#3df5e4" stop-opacity=".55"/><stop offset="1" stop-color="#3df5e4" stop-opacity="0"/></radialGradient>
-      <radialGradient id="glowo"><stop offset="0" stop-color="#ff5aa5" stop-opacity=".55"/><stop offset="1" stop-color="#ff5aa5" stop-opacity="0"/></radialGradient>
+      <radialGradient id="glowx"><stop class="gx-a" offset="0"/><stop class="gx-b" offset="1"/></radialGradient>
+      <radialGradient id="glowo"><stop class="go-a" offset="0"/><stop class="go-b" offset="1"/></radialGradient>
       <radialGradient id="glowv"><stop offset="0" stop-color="#ffcf3d" stop-opacity=".6"/><stop offset="1" stop-color="#ffcf3d" stop-opacity="0"/></radialGradient>
       <symbol id="sx" viewBox="0 0 100 100">
-        <path d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17" stroke-linecap="round" fill="none"/>
+        <path class="xs" d="M27 31L73 77M73 31L27 77" stroke-width="17" stroke-linecap="round" fill="none"/>
         <path d="M27 27L73 73M73 27L27 73" stroke="url(#gx)" stroke-width="17" stroke-linecap="round" fill="none"/>
         <path d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2" stroke-linecap="round" fill="none"/>
       </symbol>
       <symbol id="so" viewBox="0 0 100 100">
-        <circle cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16" fill="none"/>
+        <circle class="os" cx="50" cy="54" r="25" stroke-width="16" fill="none"/>
         <circle cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" fill="none"/>
         <path d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2" stroke-linecap="round" fill="none"/>
       </symbol>
@@ -1181,6 +1682,16 @@ cat > public/index.html <<'HTML'
         <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="#7a3d00" transform="translate(0 4)"/>
         <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="url(#gv)"/>
         <path d="M54 14L32 50" stroke="#fff" stroke-opacity=".8" stroke-width="3" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="strophy" viewBox="0 0 24 24">
+        <path d="M7 3h10v4a5 5 0 0 1-10 0z" fill="currentColor"/>
+        <path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
+        <path d="M10.5 12h3v4h-3zM8 17h8v3H8z" fill="currentColor"/>
+      </symbol>
+      <symbol id="sshield" viewBox="0 0 24 24">
+        <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z" fill="currentColor"/>
+        <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11z" fill="#000" fill-opacity=".18"/>
+        <path d="M12 7l1.6 3.3 3.6.5-2.6 2.5.6 3.6L12 15.2l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5z" fill="#fff" fill-opacity=".9"/>
       </symbol>
     </defs>
   </svg>
@@ -1200,6 +1711,13 @@ cat > public/index.html <<'HTML'
         </div>
         <div class="topbar-actions">
           <span class="net" id="net"><i id="networkDot"></i><span id="networkText">Connecting</span></span>
+          <button id="install" class="chip-btn chip-install" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+            Install
+          </button>
+          <button id="leaderboardBtn" class="icon-btn icon-gold" aria-label="Leaderboard">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#strophy"/></svg>
+          </button>
           <button id="sound" class="icon-btn" aria-label="Sound on" aria-pressed="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke-width="1.5"/>
@@ -1209,6 +1727,21 @@ cat > public/index.html <<'HTML'
           </button>
         </div>
       </header>
+
+      <button id="profileBar" class="profile-bar" aria-label="Edit your profile">
+        <span class="avatar avatar-lg" id="homeAvatar" data-avatar="0" aria-hidden="true">🦊</span>
+        <span class="profile-main">
+          <strong id="homeName">Player</strong>
+          <span class="profile-sub">
+            <span class="rank-badge" id="homeRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
+            <span class="rank-progress" aria-hidden="true"><i id="homeProgress"></i></span>
+          </span>
+        </span>
+        <span class="profile-stats">
+          <span class="trophies"><svg aria-hidden="true"><use href="#strophy"/></svg><b id="homeTrophies">0</b></span>
+          <span class="streak" id="homeStreak" hidden>🔥 <b id="homeStreakValue">0</b></span>
+        </span>
+      </button>
 
       <div class="hero">
         <svg class="hero-floor" viewBox="0 0 360 220" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
@@ -1252,10 +1785,16 @@ cat > public/index.html <<'HTML'
 
       <div class="title-block">
         <h1>XO Arena</h1>
-        <p>Tic tac toe on a 15-second clock. No line at the end? The faster player wins.</p>
+        <p id="modeBlurb">Tic tac toe on a 15-second clock. No line at the end? The faster player wins.</p>
       </div>
 
       <div class="lobby">
+        <div class="mode-toggle" role="radiogroup" aria-label="Game mode">
+          <i class="mode-pill" aria-hidden="true"></i>
+          <button data-mode="speed" role="radio" aria-checked="true" class="selected">⚡ Speed Clash</button>
+          <button data-mode="infinity" role="radio" aria-checked="false">∞ Infinity</button>
+        </div>
+
         <button id="quick" class="btn btn-hero">
           <span class="btn-hero-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/></svg>
@@ -1303,6 +1842,16 @@ cat > public/index.html <<'HTML'
           </button>
         </div>
 
+        <div class="theme-row">
+          <h2 class="group-title">Arena theme</h2>
+          <div class="themes" role="radiogroup" aria-label="Arena theme">
+            <button class="swatch" data-theme-pick="ice" role="radio" aria-checked="true" aria-label="Cyber Ice"><i></i><span>Cyber Ice</span></button>
+            <button class="swatch" data-theme-pick="gold" role="radio" aria-checked="false" aria-label="Royal Gold"><i></i><span>Royal Gold</span></button>
+            <button class="swatch" data-theme-pick="crimson" role="radio" aria-checked="false" aria-label="Crimson Fury"><i></i><span>Crimson Fury</span></button>
+            <button class="swatch" data-theme-pick="emerald" role="radio" aria-checked="false" aria-label="Emerald Matrix"><i></i><span>Emerald Matrix</span></button>
+          </div>
+        </div>
+
         <div class="stats" id="platformStats" hidden>
           <div><strong id="activeUsers">--</strong><small>online now</small></div>
           <div><strong id="totalMatches">--</strong><small>matches played</small></div>
@@ -1345,10 +1894,13 @@ cat > public/index.html <<'HTML'
 
       <div class="plates">
         <div class="plate plate-x" id="cardX">
-          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
+          <span class="plate-face">
+            <span class="avatar" id="avatarX" aria-hidden="true">🦊</span>
+            <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
+          </span>
           <div class="plate-info">
             <small id="labelX">You</small>
-            <span class="plate-avg">avg <b id="avgX">--</b></span>
+            <span class="plate-avg"><i class="tier-dot" id="tierX" data-tier="bronze"></i>avg <b id="avgX">--</b></span>
           </div>
           <strong id="scoreX" class="plate-score">0</strong>
         </div>
@@ -1356,9 +1908,12 @@ cat > public/index.html <<'HTML'
           <strong id="scoreO" class="plate-score">0</strong>
           <div class="plate-info">
             <small id="labelO">Computer</small>
-            <span class="plate-avg">avg <b id="avgO">--</b></span>
+            <span class="plate-avg">avg <b id="avgO">--</b><i class="tier-dot" id="tierO" data-tier="bronze"></i></span>
           </div>
-          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
+          <span class="plate-face">
+            <span class="avatar" id="avatarO" aria-hidden="true">🤖</span>
+            <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
+          </span>
         </div>
         <span class="plate-vs" id="scoreD" aria-label="Round">1</span>
       </div>
@@ -1366,11 +1921,14 @@ cat > public/index.html <<'HTML'
       <p class="turn" aria-live="polite"><i id="turnDot"></i><span id="status">Your turn</span></p>
 
       <div class="stage">
-        <div class="board-shell" id="boardShell">
+        <div class="board-shell" id="boardShell" data-turn="X">
+          <i class="turn-glow glow-x" aria-hidden="true"></i>
+          <i class="turn-glow glow-o" aria-hidden="true"></i>
           <svg class="ring" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
             <path class="ring-track" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
             <path class="ring-bar" id="speedProgress" pathLength="1" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
           </svg>
+          <div class="emote-layer" id="emoteLayer" aria-hidden="true"></div>
           <div id="board" class="board" role="grid" aria-label="Board">
             <svg class="win-layer" viewBox="0 0 100 100" aria-hidden="true">
               <line id="winLineGlow" pathLength="1"/>
@@ -1384,6 +1942,8 @@ cat > public/index.html <<'HTML'
           <span class="clock-unit">sec</span>
         </div>
       </div>
+
+      <div class="emotes" id="emotes" role="group" aria-label="Quick emotes" hidden></div>
 
       <div class="actions">
         <button id="restart" class="btn btn-primary">Restart round</button>
@@ -1400,6 +1960,7 @@ cat > public/index.html <<'HTML'
       <p id="victoryReason" class="sheet-kicker">Three in a row</p>
       <h2 id="victoryTitle">You win</h2>
       <p id="timeComparison" class="sheet-detail"></p>
+      <p id="rewardChip" class="reward-chip" hidden></p>
 
       <div class="race" aria-label="Average time per move">
         <div class="race-row race-x">
@@ -1422,6 +1983,67 @@ cat > public/index.html <<'HTML'
       </div>
     </section>
 
+    <!-- ======================= VS CLASH INTRO ======================= -->
+    <div id="vsIntro" class="vs" aria-hidden="true" hidden>
+      <div class="vs-side vs-x">
+        <span class="avatar avatar-xl" id="vsAvatarX">🦊</span>
+        <strong id="vsNameX">You</strong>
+        <span class="rank-badge" id="vsRankX" data-tier="bronze"><svg><use href="#sshield"/></svg><span>Bronze</span></span>
+      </div>
+      <div class="vs-mark"><span>VS</span></div>
+      <div class="vs-side vs-o">
+        <span class="avatar avatar-xl" id="vsAvatarO">🤖</span>
+        <strong id="vsNameO">Rival</strong>
+        <span class="rank-badge" id="vsRankO" data-tier="bronze"><svg><use href="#sshield"/></svg><span>Bronze</span></span>
+      </div>
+      <p class="vs-mode" id="vsMode">Speed Clash</p>
+    </div>
+
+    <!-- ======================= MODALS ======================= -->
+    <div id="modalScrim" class="scrim modal-scrim" hidden></div>
+
+    <section id="profileModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="profileTitle" hidden>
+      <header class="modal-head">
+        <h2 id="profileTitle">Your profile</h2>
+        <button class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <label class="field">
+        <span>Nickname</span>
+        <input id="nameInput" maxlength="16" autocomplete="nickname" spellcheck="false" placeholder="Pick a nickname">
+      </label>
+      <div class="field">
+        <span>Avatar</span>
+        <div class="avatar-grid" id="avatarGrid" role="radiogroup" aria-label="Avatar"></div>
+      </div>
+      <div class="rank-card">
+        <span class="rank-badge rank-badge-lg" id="profileRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
+        <div class="rank-meter"><i id="profileProgress"></i></div>
+        <small id="profileNext">100 trophies to Silver</small>
+        <dl class="rank-stats">
+          <div><dt>Trophies</dt><dd id="pTrophies">0</dd></div>
+          <div><dt>Wins</dt><dd id="pWins">0</dd></div>
+          <div><dt>Streak</dt><dd id="pStreak">0</dd></div>
+          <div><dt>Best</dt><dd id="pBest">0</dd></div>
+        </dl>
+        <small class="rank-note">Trophies come from online matches: win +30 (+5 per streak), lose −12.</small>
+      </div>
+      <button id="profileSave" class="btn btn-primary">Save</button>
+    </section>
+
+    <section id="leaderboardModal" class="modal modal-tall" role="dialog" aria-modal="true" aria-labelledby="boardTitle" hidden>
+      <header class="modal-head">
+        <h2 id="boardTitle">Leaderboard</h2>
+        <button class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <p class="modal-sub">Top 25 players by trophies</p>
+      <ol class="board-list" id="boardList"></ol>
+      <p class="board-empty" id="boardEmpty" hidden>No ranked matches yet. Win online to be first!</p>
+    </section>
+
     <div id="message" class="toast" role="status" aria-live="polite"></div>
   </main>
 </body>
@@ -1429,8 +2051,10 @@ cat > public/index.html <<'HTML'
 HTML
 
 cat > public/style.css <<'CSS'
-/* XO Arena Pro — mobile-first, compositor-friendly styles.
-   Only transform and opacity animate; no animated blur, no backdrop-filter. */
+/* XO Arena Pro — studio arcade build. Mobile-first, compositor-friendly:
+   only transform and opacity animate; no animated blur, no backdrop-filter,
+   no layout-affecting properties in any keyframes. Themes swap colour
+   variables only, so changing theme never shifts layout. */
 
 @font-face { font-family: "Shoulders"; font-weight: 600; font-display: swap; src: url(data:font/woff2;base64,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) format("woff2"); }
 @font-face { font-family: "Shoulders"; font-weight: 800; font-display: swap; src: url(data:font/woff2;base64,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) format("woff2"); }
@@ -1439,17 +2063,8 @@ cat > public/style.css <<'CSS'
 
 :root {
   color-scheme: dark;
-  --ink: #0e0a24;
-  --court: #1a1440;
-  --court-2: #241b57;
-  --line: rgba(190, 178, 255, .14);
-  --ice: #3df5e4;
-  --rose: #ff5aa5;
-  --volt: #ffcf3d;
   --alarm: #ff6a3d;
   --text: #f4f1ff;
-  --haze: #b4add9;
-  --dim: #8079ad;
   --display: "Shoulders", "Arial Narrow", Impact, system-ui, sans-serif;
   --ui: "Figtree", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --turn: var(--ice);
@@ -1458,6 +2073,77 @@ cat > public/style.css <<'CSS'
   --safe-t: env(safe-area-inset-top, 0px);
   --safe-b: env(safe-area-inset-bottom, 0px);
 }
+
+
+/* ---------- Arena themes (colour variables only) ---------- */
+:root, [data-theme="ice"] {
+  --ink: #0e0a24;
+  --line: rgba(190, 178, 255, .14);
+  --haze: #b4add9;
+  --dim: #8079ad;
+  --volt: #ffcf3d;
+  --ice: #3df5e4; --x-1: #e9fffd; --x-2: #6ffbee; --x-3: #20c9d6; --x-4: #1497b8; --x-shade: #06404d;
+  --rose: #ff5aa5; --o-1: #fff0f8; --o-2: #ff86c0; --o-3: #f2388f; --o-4: #b81d6c; --o-shade: #5c0c34;
+  --bg-1: #3a2a9a; --bg-2: #23186a; --bg-3: #3d0f45; --bg-4: #0b3b4f;
+  --panel-hi: #2d2370; --panel-lo: #221a58; --panel-edge: #130e36;
+  --shell-hi: #241b5e; --shell-lo: #130d36;
+  --cell-1: #30277a; --cell-2: #231b5c; --cell-3: #1b1449; --cell-edge: #0d0928;
+  --sheet-1: #2c2274; --sheet-2: #1c1550; --sheet-3: #160f40;
+  --field: #120d33;
+}
+[data-theme="gold"] {
+  --ink: #0c0a17;
+  --line: rgba(255, 222, 160, .15);
+  --haze: #d9ccab;
+  --dim: #9c8f72;
+  --volt: #ffe9a8;
+  --ice: #ffcc4d; --x-1: #fff8dc; --x-2: #ffe07a; --x-3: #f2b01f; --x-4: #b5760c; --x-shade: #4a2e00;
+  --rose: #b48cff; --o-1: #f4eeff; --o-2: #cfb5ff; --o-3: #9a6bff; --o-4: #6a3fd1; --o-shade: #2a1260;
+  --bg-1: #5a4513; --bg-2: #2a1f3d; --bg-3: #3a1644; --bg-4: #16264a;
+  --panel-hi: #2c2542; --panel-lo: #1f1a31; --panel-edge: #0d0b18;
+  --shell-hi: #241e38; --shell-lo: #110e1f;
+  --cell-1: #2f2849; --cell-2: #221d38; --cell-3: #1a162c; --cell-edge: #090712;
+  --sheet-1: #2e2645; --sheet-2: #1f1a31; --sheet-3: #171326;
+  --field: #110e1f;
+}
+[data-theme="crimson"] {
+  --ink: #12060a;
+  --line: rgba(255, 175, 175, .14);
+  --haze: #e2b5b9;
+  --dim: #a3737a;
+  --volt: #ffe14d;
+  --ice: #ff4d5e; --x-1: #ffe9eb; --x-2: #ff8f99; --x-3: #ef2a3e; --x-4: #a6101f; --x-shade: #470610;
+  --rose: #ffa63d; --o-1: #fff4e0; --o-2: #ffc87c; --o-3: #f58a12; --o-4: #b05800; --o-shade: #4a2400;
+  --bg-1: #7a1626; --bg-2: #3a0a14; --bg-3: #4a1c05; --bg-4: #2a0a2c;
+  --panel-hi: #3b1521; --panel-lo: #2a0f18; --panel-edge: #14050a;
+  --shell-hi: #300f19; --shell-lo: #17060c;
+  --cell-1: #431826; --cell-2: #30101b; --cell-3: #250b14; --cell-edge: #0f0307;
+  --sheet-1: #3d1622; --sheet-2: #2a0f18; --sheet-3: #200b12;
+  --field: #1a070d;
+}
+[data-theme="emerald"] {
+  --ink: #03110b;
+  --line: rgba(140, 255, 190, .13);
+  --haze: #a9dabf;
+  --dim: #6b9b81;
+  --volt: #e6ff5c;
+  --ice: #3dff8a; --x-1: #e8fff1; --x-2: #8dffbb; --x-3: #1fd46b; --x-4: #0e8c44; --x-shade: #023b19;
+  --rose: #3dd2ff; --o-1: #e8fbff; --o-2: #8ae6ff; --o-3: #1fb0e6; --o-4: #0a74a6; --o-shade: #022d40;
+  --bg-1: #0d5c34; --bg-2: #06301c; --bg-3: #08393a; --bg-4: #1c3a07;
+  --panel-hi: #103526; --panel-lo: #0a251a; --panel-edge: #03100a;
+  --shell-hi: #0c2c1e; --shell-lo: #05170f;
+  --cell-1: #113f2b; --cell-2: #0b2d1f; --cell-3: #082317; --cell-edge: #020b06;
+  --sheet-1: #113726; --sheet-2: #0a251a; --sheet-3: #071c13;
+  --field: #061a11;
+}
+
+/* SVG gradient stops follow the theme */
+.x1 { stop-color: var(--x-1); } .x2 { stop-color: var(--x-2); } .x3 { stop-color: var(--x-3); } .x4 { stop-color: var(--x-4); }
+.o1 { stop-color: var(--o-1); } .o2 { stop-color: var(--o-2); } .o3 { stop-color: var(--o-3); } .o4 { stop-color: var(--o-4); }
+.gx-a { stop-color: var(--ice); stop-opacity: .55; } .gx-b { stop-color: var(--ice); stop-opacity: 0; }
+.go-a { stop-color: var(--rose); stop-opacity: .55; } .go-b { stop-color: var(--rose); stop-opacity: 0; }
+.xs { stroke: var(--x-shade); }
+.os { stroke: var(--o-shade); }
 
 *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
@@ -1489,9 +2175,9 @@ svg { display: block; }
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(120% 55% at 50% -8%, #3a2a9a 0%, #23186a 30%, transparent 62%),
-    radial-gradient(70% 40% at 0% 100%, #3d0f45 0%, transparent 70%),
-    radial-gradient(70% 40% at 100% 85%, #0b3b4f 0%, transparent 70%),
+    radial-gradient(120% 55% at 50% -8%, var(--bg-1) 0%, var(--bg-2) 30%, transparent 62%),
+    radial-gradient(70% 40% at 0% 100%, var(--bg-3) 0%, transparent 70%),
+    radial-gradient(70% 40% at 100% 85%, var(--bg-4) 0%, transparent 70%),
     var(--ink);
 }
 .backdrop::after {
@@ -1573,8 +2259,8 @@ svg { display: block; }
   font-weight: 700;
   font-size: 14px;
   color: var(--ice);
-  background: rgba(61,245,228,.1);
-  border: 1px solid rgba(61,245,228,.28);
+  background: color-mix(in srgb, var(--ice) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ice) 28%, transparent);
 }
 .chip-btn svg { width: 17px; height: 17px; }
 .chip-quiet { color: var(--haze); background: rgba(255,255,255,.06); border-color: var(--line); height: 34px; font-size: 13px; }
@@ -1591,13 +2277,15 @@ svg { display: block; }
 .hero {
   position: relative;
   flex: none;
-  height: clamp(150px, 28dvh, 236px);
+  height: clamp(124px, 23dvh, 210px);
   margin: 6px -18px 0;
   overflow: hidden;
   contain: strict;
 }
 .hero-floor, .hero-streaks { position: absolute; inset: 0; width: 100%; height: 100%; }
-.hero::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 45%; background: linear-gradient(rgba(14,10,36,0), var(--ink) 92%); pointer-events: none; }
+/* Static mask on the floor art only: softens the top edge under the profile bar */
+.hero-floor { -webkit-mask-image: linear-gradient(transparent, #000 30%); mask-image: linear-gradient(transparent, #000 30%); }
+.hero::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 45%; background: linear-gradient(transparent, var(--ink) 92%); pointer-events: none; }
 .hero-piece { z-index: 1; }
 .hero-piece { position: absolute; will-change: transform; }
 .hero-piece svg { width: 100%; height: 100%; overflow: visible; }
@@ -1672,14 +2360,14 @@ svg { display: block; }
   border-radius: 16px;
   font-weight: 700;
   font-size: 15px;
-  background: linear-gradient(180deg, #2d2370, #221a58);
+  background: linear-gradient(180deg, var(--panel-hi), var(--panel-lo));
   border: 1px solid var(--line);
-  box-shadow: 0 4px 0 #130e36, inset 0 1px 0 rgba(255,255,255,.08);
+  box-shadow: 0 4px 0 var(--panel-edge), inset 0 1px 0 rgba(255,255,255,.08);
 }
 .btn-tile svg { width: 19px; height: 19px; flex: none; color: var(--ice); }
 #joinToggle svg { color: var(--rose); }
-.btn-tile.is-pressed { transform: translate3d(0, 3px, 0); box-shadow: 0 1px 0 #130e36, inset 0 1px 0 rgba(255,255,255,.08); }
-.btn-tile[aria-expanded="true"] { border-color: rgba(255,90,165,.45); }
+.btn-tile.is-pressed { transform: translate3d(0, 3px, 0); box-shadow: 0 1px 0 var(--panel-edge), inset 0 1px 0 rgba(255,255,255,.08); }
+.btn-tile[aria-expanded="true"] { border-color: color-mix(in srgb, var(--rose) 45%, transparent); }
 
 .join { display: flex; gap: 10px; animation: drop .26s var(--ease-out); }
 @keyframes drop { from { opacity: 0; transform: translate3d(0, -8px, 0); } to { opacity: 1; transform: none; } }
@@ -1689,7 +2377,7 @@ svg { display: block; }
   height: 54px;
   padding: 0 16px;
   border-radius: 16px;
-  background: #120d33;
+  background: var(--field);
   border: 1.5px solid var(--line);
   font: 800 22px/1 var(--display);
   letter-spacing: 3px;
@@ -1699,8 +2387,8 @@ svg { display: block; }
 }
 .join input::placeholder { font: 500 15px var(--ui); letter-spacing: 0; text-transform: none; color: var(--dim); }
 .join input:focus { border-color: var(--rose); }
-.btn-join { height: 54px; padding: 0 22px; border-radius: 16px; font: 800 20px/1 var(--display); text-transform: uppercase; background: var(--rose); color: #2a0016; box-shadow: 0 4px 0 #a3205f; }
-.btn-join.is-pressed { transform: translate3d(0, 3px, 0); box-shadow: 0 1px 0 #a3205f; }
+.btn-join { height: 54px; padding: 0 22px; border-radius: 16px; font: 800 20px/1 var(--display); text-transform: uppercase; background: var(--rose); color: var(--o-shade); box-shadow: 0 4px 0 var(--o-4); }
+.btn-join.is-pressed { transform: translate3d(0, 3px, 0); box-shadow: 0 1px 0 var(--o-4); }
 
 .group-title { margin: 12px 2px 0; font: 600 15px/1.2 var(--ui); color: var(--haze); }
 
@@ -1714,9 +2402,9 @@ svg { display: block; }
   padding: 14px;
   border-radius: 20px;
   text-align: left;
-  background: linear-gradient(170deg, #2a2068, #1b1448);
+  background: linear-gradient(170deg, var(--panel-hi), var(--panel-lo));
   border: 1px solid var(--line);
-  box-shadow: 0 5px 0 #110c30, inset 0 1px 0 rgba(255,255,255,.08);
+  box-shadow: 0 5px 0 var(--panel-edge), inset 0 1px 0 rgba(255,255,255,.08);
   overflow: hidden;
 }
 .btn-mode::before {
@@ -1727,11 +2415,11 @@ svg { display: block; }
   width: 90%;
   aspect-ratio: 1;
   border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(61,245,228,.22), transparent);
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--ice) 22%, transparent), transparent);
   pointer-events: none;
 }
-.btn-mode-local::before { background: radial-gradient(closest-side, rgba(255,90,165,.22), transparent); }
-.btn-mode.is-pressed { transform: translate3d(0, 4px, 0); box-shadow: 0 1px 0 #110c30, inset 0 1px 0 rgba(255,255,255,.08); }
+.btn-mode-local::before { background: radial-gradient(closest-side, color-mix(in srgb, var(--rose) 22%, transparent), transparent); }
+.btn-mode.is-pressed { transform: translate3d(0, 4px, 0); box-shadow: 0 1px 0 var(--panel-edge), inset 0 1px 0 rgba(255,255,255,.08); }
 .mode-art { width: 52px; height: 52px; margin-bottom: auto; }
 .mode-art svg { width: 100%; height: 100%; overflow: visible; }
 .btn-mode strong { margin-top: 10px; font: 800 21px/1.02 var(--display); text-transform: uppercase; letter-spacing: .3px; }
@@ -1785,14 +2473,14 @@ svg { display: block; }
   flex: none;
 }
 .levels button { position: relative; z-index: 1; height: 36px; border-radius: 10px; font-size: 14px; font-weight: 700; color: var(--haze); transition: color .2s ease; }
-.levels button.selected { color: #08201f; }
+.levels button.selected { color: var(--x-shade); }
 .levels-pill {
   position: absolute;
   top: 4px; left: 4px; bottom: 4px;
   width: calc((100% - 8px) / 3);
   border-radius: 10px;
-  background: linear-gradient(180deg, #8ffff4, var(--ice));
-  box-shadow: 0 3px 10px rgba(61,245,228,.3);
+  background: linear-gradient(180deg, var(--x-2), var(--ice));
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--ice) 30%, transparent);
   transform: translate3d(calc(var(--lv, 1) * 100%), 0, 0);
   transition: transform .32s var(--ease-spring);
   will-change: transform;
@@ -1807,7 +2495,7 @@ svg { display: block; }
   height: 66px;
   padding: 0 12px;
   border-radius: 18px;
-  background: linear-gradient(180deg, #261d5e, #1b1447);
+  background: linear-gradient(180deg, var(--panel-hi), var(--panel-lo));
   border: 1.5px solid var(--line);
   transition: transform .3s var(--ease-spring), opacity .3s ease;
 }
@@ -1853,9 +2541,47 @@ svg { display: block; }
   aspect-ratio: 1;
   padding: 12px;
   border-radius: 26px;
-  background: linear-gradient(180deg, #1f1750, #150f3a);
-  box-shadow: 0 18px 40px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.07);
+  /* Dark glass slab: lit top edge, bevelled sides, deep inner well */
+  background:
+    linear-gradient(160deg, rgba(255,255,255,.10) 0%, rgba(255,255,255,0) 28%),
+    linear-gradient(180deg, var(--shell-hi), var(--shell-lo));
+  box-shadow:
+    0 2px 0 rgba(255,255,255,.04),
+    0 10px 0 -2px var(--cell-edge),
+    0 24px 44px rgba(0,0,0,.5),
+    inset 0 1.5px 0 rgba(255,255,255,.16),
+    inset 0 -2px 0 rgba(0,0,0,.35),
+    inset 0 0 0 1px rgba(255,255,255,.05);
 }
+/* Specular rim: a static sheen along the top-left edge */
+.board-shell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(135deg, rgba(255,255,255,.22) 0%, rgba(255,255,255,0) 14%, rgba(255,255,255,0) 86%, rgba(255,255,255,.06) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  padding: 1.5px;
+}
+/* Turn glow: two static glows cross-faded with opacity only */
+.turn-glow {
+  position: absolute;
+  inset: -2px;
+  border-radius: 28px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .35s ease;
+  will-change: opacity;
+}
+.glow-x { box-shadow: 0 0 26px 2px color-mix(in srgb, var(--ice) 45%, transparent), 0 0 70px 6px color-mix(in srgb, var(--ice) 16%, transparent); }
+.glow-o { box-shadow: 0 0 26px 2px color-mix(in srgb, var(--rose) 45%, transparent), 0 0 70px 6px color-mix(in srgb, var(--rose) 16%, transparent); }
+.board-shell[data-turn="X"]:not(.idle) .glow-x,
+.board-shell[data-turn="O"]:not(.idle) .glow-o { opacity: 1; animation: breathe 2.4s ease-in-out infinite alternate; }
+.board-shell.warn .turn-glow { animation-duration: .5s; }
+@keyframes breathe { from { opacity: .55; } to { opacity: 1; } }
 @supports not (width: 1cqw) { .board-shell { width: min(88vw, 52dvh, 440px); } }
 
 .ring { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
@@ -1884,8 +2610,16 @@ svg { display: block; }
 .cell {
   position: relative;
   border-radius: 16px;
-  background: linear-gradient(160deg, #2e2575 0%, #231b5c 55%, #1d164e 100%);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.1), inset 0 -3px 0 rgba(0,0,0,.25), 0 3px 0 #0f0b2c;
+  /* Bevelled glass key: top sheen, inner depth, a hard drop edge */
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.09) 0%, rgba(255,255,255,0) 42%),
+    linear-gradient(160deg, var(--cell-1) 0%, var(--cell-2) 55%, var(--cell-3) 100%);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255,255,255,.14),
+    inset 0 -4px 0 rgba(0,0,0,.28),
+    inset 0 0 0 1px rgba(255,255,255,.04),
+    0 4px 0 var(--cell-edge),
+    0 8px 14px -6px rgba(0,0,0,.6);
   overflow: visible;
 }
 .cell:disabled { cursor: default; }
@@ -1975,7 +2709,7 @@ svg { display: block; }
   align-items: center;
   padding: 10px 18px calc(var(--safe-b) + 16px);
   border-radius: 28px 28px 0 0;
-  background: linear-gradient(180deg, #2c2274 0%, #1c1550 40%, #160f40 100%);
+  background: linear-gradient(180deg, var(--sheet-1) 0%, var(--sheet-2) 40%, var(--sheet-3) 100%);
   border-top: 1px solid rgba(255,255,255,.14);
   box-shadow: 0 -20px 50px rgba(0,0,0,.45);
   text-align: center;
@@ -2002,8 +2736,8 @@ svg { display: block; }
 .race-o .race-name { color: var(--rose); }
 .race-track { height: 12px; border-radius: 8px; background: rgba(255,255,255,.07); overflow: hidden; }
 .race-track i { display: block; height: 100%; border-radius: inherit; transform-origin: left center; transform: scaleX(0); transition: transform .8s .35s var(--ease-out); }
-.race-x i { background: linear-gradient(90deg, #1497b8, var(--ice)); }
-.race-o i { background: linear-gradient(90deg, #b81d6c, var(--rose)); }
+.race-x i { background: linear-gradient(90deg, var(--x-4), var(--ice)); }
+.race-o i { background: linear-gradient(90deg, var(--o-4), var(--rose)); }
 .race-row b { font: 800 20px/1 var(--display); text-align: right; font-variant-numeric: tabular-nums; }
 .race-row.faster b::after { content: " ⚡"; font-size: 14px; }
 
@@ -2037,6 +2771,309 @@ svg { display: block; }
 }
 .toast.show { transform: translate3d(-50%, 0, 0); opacity: 1; }
 
+/* ---------- Profile, ranks & avatars ---------- */
+.avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-size: 19px;
+  line-height: 1;
+  background: radial-gradient(circle at 35% 30%, rgba(255,255,255,.35), transparent 55%), var(--av, #4a3fb0);
+  box-shadow: inset 0 -2px 0 rgba(0,0,0,.25), 0 0 0 2px rgba(255,255,255,.12);
+}
+.avatar[data-avatar="0"] { --av: #e0662a; } .avatar[data-avatar="1"] { --av: #3a7bd5; }
+.avatar[data-avatar="2"] { --av: #1f9d6b; } .avatar[data-avatar="3"] { --av: #7a3fd1; }
+.avatar[data-avatar="4"] { --av: #d99a1e; } .avatar[data-avatar="5"] { --av: #8a5a3a; }
+.avatar[data-avatar="6"] { --av: #2d2d48; } .avatar[data-avatar="7"] { --av: #d14a9a; }
+.avatar[data-avatar="ai"] { --av: #1f5c66; }
+.avatar-lg { width: 46px; height: 46px; font-size: 26px; }
+.avatar-xl { width: 92px; height: 92px; font-size: 52px; box-shadow: inset 0 -4px 0 rgba(0,0,0,.25), 0 0 0 4px rgba(255,255,255,.16), 0 14px 30px rgba(0,0,0,.45); }
+
+.rank-badge {
+  --tier: #c98a4b;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px 0 4px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--tier);
+  background: color-mix(in srgb, var(--tier) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tier) 38%, transparent);
+}
+.rank-badge svg { width: 14px; height: 14px; color: var(--tier); }
+.rank-badge-lg { height: 30px; font-size: 14px; padding: 0 12px 0 6px; border-radius: 15px; }
+.rank-badge-lg svg { width: 20px; height: 20px; }
+[data-tier="bronze"] { --tier: #e09155; }
+[data-tier="silver"] { --tier: #c9d3e6; }
+[data-tier="gold"] { --tier: #ffd04a; }
+[data-tier="diamond"] { --tier: #7fe4ff; }
+[data-tier="neon"] { --tier: #ff6bf2; }
+.tier-dot { display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px; border-radius: 50%; background: var(--tier); box-shadow: 0 0 0 2px color-mix(in srgb, var(--tier) 25%, transparent); vertical-align: middle; }
+
+.profile-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  margin-top: 10px;
+  padding: 9px 12px 9px 9px;
+  border-radius: 20px;
+  text-align: left;
+  background: linear-gradient(180deg, var(--panel-hi), var(--panel-lo));
+  border: 1px solid var(--line);
+  box-shadow: 0 4px 0 var(--panel-edge), inset 0 1px 0 rgba(255,255,255,.08);
+  transition: transform .16s var(--ease-out);
+}
+.profile-bar.is-pressed { transform: translate3d(0, 3px, 0); }
+.profile-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.profile-main strong { font: 800 21px/1 var(--display); letter-spacing: .3px; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.profile-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rank-progress { flex: 1; max-width: 90px; height: 5px; border-radius: 3px; background: rgba(255,255,255,.08); overflow: hidden; }
+.rank-progress i, .rank-meter i { display: block; height: 100%; border-radius: inherit; background: var(--tier, var(--volt)); transform-origin: left; transform: scaleX(var(--p, 0)); transition: transform .6s var(--ease-out); }
+.profile-stats { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex: none; }
+.trophies { display: inline-flex; align-items: center; gap: 5px; font: 800 22px/1 var(--display); color: var(--volt); font-variant-numeric: tabular-nums; }
+.trophies svg { width: 18px; height: 18px; color: var(--volt); }
+.streak { font-size: 13px; font-weight: 700; color: #ffb35c; }
+.streak.hot { animation: flame 1.2s ease-in-out infinite alternate; }
+@keyframes flame { from { transform: scale(1); } to { transform: scale(1.12); } }
+
+.icon-gold { color: var(--volt); }
+.icon-gold svg { width: 21px; height: 21px; }
+.chip-install { height: 36px; padding: 0 11px; font-size: 13px; }
+
+/* ---------- Mode toggle ---------- */
+.mode-toggle {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 4px;
+  border-radius: 16px;
+  background: rgba(0,0,0,.28);
+  border: 1px solid var(--line);
+}
+.mode-toggle button { position: relative; z-index: 1; height: 40px; border-radius: 12px; font-weight: 700; font-size: 15px; color: var(--haze); transition: color .2s ease; }
+.mode-toggle button.selected { color: var(--x-shade); }
+.mode-pill {
+  position: absolute;
+  top: 4px; left: 4px; bottom: 4px;
+  width: calc((100% - 8px) / 2);
+  border-radius: 12px;
+  background: linear-gradient(180deg, var(--x-2), var(--ice));
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--ice) 30%, transparent), inset 0 1px 0 rgba(255,255,255,.5);
+  transform: translate3d(calc(var(--m, 0) * 100%), 0, 0);
+  transition: transform .32s var(--ease-spring);
+  will-change: transform;
+}
+
+/* ---------- Theme picker ---------- */
+.theme-row { display: flex; flex-direction: column; gap: 8px; }
+.themes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.swatch {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 4px 7px;
+  border-radius: 14px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--haze);
+  background: rgba(255,255,255,.04);
+  border: 1.5px solid var(--line);
+  transition: transform .16s var(--ease-out), border-color .2s ease;
+}
+.swatch i { width: 34px; height: 34px; border-radius: 50%; box-shadow: inset 0 -3px 0 rgba(0,0,0,.25), 0 0 0 2px rgba(255,255,255,.1); }
+.swatch[data-theme-pick="ice"] i { background: conic-gradient(from 200deg, #3df5e4 0 50%, #ff5aa5 50% 100%); }
+.swatch[data-theme-pick="gold"] i { background: conic-gradient(from 200deg, #ffcc4d 0 50%, #b48cff 50% 100%); }
+.swatch[data-theme-pick="crimson"] i { background: conic-gradient(from 200deg, #ff4d5e 0 50%, #ffa63d 50% 100%); }
+.swatch[data-theme-pick="emerald"] i { background: conic-gradient(from 200deg, #3dff8a 0 50%, #3dd2ff 50% 100%); }
+.swatch span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.swatch[aria-checked="true"] { border-color: var(--ice); color: var(--text); }
+.swatch.is-pressed { transform: scale(.94); }
+
+/* ---------- Plates: avatar + mark ---------- */
+.plate-face { position: relative; flex: none; width: 38px; height: 38px; }
+.plate-face .avatar { width: 38px; height: 38px; font-size: 21px; }
+.plate-face .plate-mark { position: absolute; width: 20px; height: 20px; right: -6px; bottom: -5px; }
+.plate-o .plate-face .plate-mark { right: auto; left: -6px; }
+
+/* ---------- Infinity: oldest mark warning + clean vanish ---------- */
+.cell.fading .mark { animation: pop .42s var(--ease-spring) both, fadeWarn .8s ease-in-out .2s infinite alternate; }
+@keyframes fadeWarn { from { opacity: 1; } to { opacity: .32; } }
+.mark.vanish { animation: vanish .28s var(--ease-out) forwards !important; }
+@keyframes vanish { to { opacity: 0; transform: scale(.4) rotate(14deg); } }
+.match-title .mode-tag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 8px; font-size: 11px; font-weight: 700; color: var(--ice); background: color-mix(in srgb, var(--ice) 14%, transparent); vertical-align: 1px; }
+
+/* ---------- Quick emotes ---------- */
+.emotes { display: flex; justify-content: center; gap: 8px; margin-top: 10px; flex: none; }
+.emotes button {
+  width: 46px;
+  height: 40px;
+  border-radius: 13px;
+  font-size: 22px;
+  line-height: 1;
+  background: rgba(255,255,255,.06);
+  border: 1px solid var(--line);
+  transition: transform .16s var(--ease-out), opacity .2s ease;
+}
+.emotes button.is-pressed { transform: scale(.88); }
+.emotes.cooling button { opacity: .4; }
+.emote-layer { position: absolute; inset: 0; z-index: 6; pointer-events: none; overflow: visible; }
+.emote-float {
+  position: absolute;
+  bottom: 18%;
+  font-size: 44px;
+  line-height: 1;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation: emoteUp 1.5s var(--ease-out) forwards;
+}
+.emote-float.from-x { left: 10%; }
+.emote-float.from-o { right: 10%; }
+@keyframes emoteUp {
+  0% { opacity: 0; transform: translate3d(0, 20px, 0) scale(.4); }
+  15% { opacity: 1; transform: translate3d(0, -10px, 0) scale(1.25); }
+  30% { transform: translate3d(0, -30px, 0) scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translate3d(var(--dx, 0), -180px, 0) scale(.9); }
+}
+
+/* ---------- VS Clash intro (transform + opacity only) ---------- */
+.vs {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  grid-template-rows: 1fr auto 1fr auto;
+  align-items: center;
+  justify-items: center;
+  padding: calc(var(--safe-t) + 30px) 24px calc(var(--safe-b) + 40px);
+  background:
+    linear-gradient(160deg, color-mix(in srgb, var(--ice) 30%, var(--ink)) 0 50%, color-mix(in srgb, var(--rose) 30%, var(--ink)) 50% 100%);
+  pointer-events: auto;
+}
+.vs.play { animation: vsOut .25s 1.05s ease forwards; }
+@keyframes vsOut { to { opacity: 0; } }
+.vs-side { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; max-width: 100%; }
+.vs-side strong { font: 800 34px/1 var(--display); text-transform: uppercase; letter-spacing: .5px; max-width: 12ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 3px 0 rgba(0,0,0,.35); }
+.vs-x { color: var(--x-1); }
+.vs-o { color: var(--o-1); }
+.vs.play .vs-x { animation: vsInL .42s var(--ease-spring) both; }
+.vs.play .vs-o { animation: vsInR .42s .06s var(--ease-spring) both; }
+@keyframes vsInL { from { transform: translate3d(-120%, 0, 0) rotate(-8deg); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes vsInR { from { transform: translate3d(120%, 0, 0) rotate(8deg); opacity: 0; } to { transform: none; opacity: 1; } }
+.vs-mark span {
+  display: block;
+  font: 800 92px/1 var(--display);
+  color: var(--volt);
+  text-shadow: 0 6px 0 rgba(0,0,0,.4), 0 0 30px color-mix(in srgb, var(--volt) 60%, transparent);
+}
+.vs.play .vs-mark span { animation: vsSlam .5s .26s var(--ease-spring) both; }
+@keyframes vsSlam { 0% { transform: scale(3) rotate(-12deg); opacity: 0; } 60% { transform: scale(.9) rotate(3deg); opacity: 1; } 100% { transform: scale(1) rotate(0); opacity: 1; } }
+.vs-mode { font-weight: 700; font-size: 14px; letter-spacing: 2px; text-transform: uppercase; color: var(--text); opacity: .8; }
+
+/* ---------- Modals ---------- */
+.modal-scrim { z-index: 70; }
+.modal {
+  position: absolute;
+  left: 12px; right: 12px;
+  top: 50%;
+  z-index: 71;
+  max-height: calc(100% - var(--safe-t) - var(--safe-b) - 40px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  border-radius: 26px;
+  background: linear-gradient(180deg, var(--sheet-1), var(--sheet-3));
+  border: 1px solid rgba(255,255,255,.12);
+  box-shadow: 0 30px 60px rgba(0,0,0,.55);
+  opacity: 0;
+  transform: translate3d(0, -46%, 0) scale(.94);
+  transition: opacity .2s ease, transform .3s var(--ease-spring);
+  overflow: hidden;
+}
+.modal.open { opacity: 1; transform: translate3d(0, -50%, 0); }
+.modal-tall { height: calc(100% - var(--safe-t) - var(--safe-b) - 60px); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.modal-head h2 { font: 800 30px/1 var(--display); text-transform: uppercase; letter-spacing: .5px; }
+.modal-sub { margin-top: -8px; font-size: 13px; color: var(--dim); }
+.field { display: flex; flex-direction: column; gap: 7px; }
+.field > span { font-size: 13px; font-weight: 700; color: var(--haze); }
+.field input {
+  height: 50px;
+  padding: 0 14px;
+  border-radius: 14px;
+  background: var(--field);
+  border: 1.5px solid var(--line);
+  font: 800 22px/1 var(--display);
+  letter-spacing: .5px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.field input:focus { border-color: var(--ice); }
+.avatar-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.avatar-grid button { display: grid; place-items: center; padding: 6px 0; border-radius: 16px; border: 2px solid transparent; transition: transform .16s var(--ease-out), border-color .2s ease; }
+.avatar-grid button .avatar { width: 50px; height: 50px; font-size: 28px; }
+.avatar-grid button[aria-checked="true"] { border-color: var(--ice); background: color-mix(in srgb, var(--ice) 10%, transparent); }
+.avatar-grid button.is-pressed { transform: scale(.92); }
+.rank-card { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px; border-radius: 18px; background: rgba(0,0,0,.2); border: 1px solid var(--line); }
+.rank-meter { width: 100%; height: 8px; border-radius: 4px; background: rgba(255,255,255,.08); overflow: hidden; }
+.rank-card small { font-size: 12px; color: var(--dim); text-align: center; }
+.rank-stats { display: grid; grid-template-columns: repeat(4, 1fr); width: 100%; }
+.rank-stats div { display: flex; flex-direction: column-reverse; align-items: center; }
+.rank-stats dd { font: 800 22px/1 var(--display); font-variant-numeric: tabular-nums; }
+.rank-stats dt { font-size: 11px; color: var(--dim); margin-top: 3px; }
+.modal .btn-primary { flex: none; }
+
+.board-list { list-style: none; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; scrollbar-width: none; }
+.board-list::-webkit-scrollbar { display: none; }
+.board-list li {
+  display: grid;
+  grid-template-columns: 30px 38px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 8px 12px 8px 8px;
+  border-radius: 16px;
+  background: rgba(255,255,255,.04);
+  border: 1px solid var(--line);
+}
+.board-list li:nth-child(1) { background: linear-gradient(90deg, rgba(255,208,74,.18), rgba(255,255,255,.03)); }
+.board-list li:nth-child(2) { background: linear-gradient(90deg, rgba(201,211,230,.14), rgba(255,255,255,.03)); }
+.board-list li:nth-child(3) { background: linear-gradient(90deg, rgba(224,145,85,.15), rgba(255,255,255,.03)); }
+.board-list .pos { font: 800 22px/1 var(--display); text-align: center; color: var(--haze); font-variant-numeric: tabular-nums; }
+.board-list .who { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.board-list .who strong { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.board-list .who small { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.board-list .score { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.board-list .score .trophies { font-size: 20px; }
+.board-list .score .trophies svg { width: 15px; height: 15px; }
+.board-list .skeleton { opacity: .5; }
+.board-empty { text-align: center; color: var(--haze); padding: 30px 10px; }
+
+.reward-chip {
+  margin-top: 10px;
+  padding: 6px 14px;
+  border-radius: 14px;
+  font: 800 20px/1.1 var(--display);
+  letter-spacing: .4px;
+  color: var(--volt);
+  background: color-mix(in srgb, var(--volt) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--volt) 35%, transparent);
+}
+.reward-chip.loss { color: var(--haze); background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px var(--line); }
+.sheet.open .reward-chip { animation: badgeIn .6s .35s var(--ease-spring) both; }
+
 /* ---------- Short phones ---------- */
 @media (max-height: 700px) {
   .plate { height: 58px; }
@@ -2046,6 +3083,8 @@ svg { display: block; }
   .btn-primary { height: 52px; }
   .turn { margin-top: 10px; }
   .btn-mode { min-height: 118px; }
+  .emotes button { height: 36px; }
+  .avatar-xl { width: 76px; height: 76px; font-size: 42px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2081,8 +3120,9 @@ cat > public/speed-ui.js <<'UI'
     return (ms / 1000).toFixed(2) + "s";
   }
 
-  function sync(remaining) {
-    onlineDeadline = performance.now() + Math.max(0, Number(remaining) || 0);
+  // `grace` is the VS-intro delay before the server clock starts.
+  function sync(remaining, grace = 0) {
+    onlineDeadline = performance.now() + Math.max(0, Number(remaining) || 0) + Math.max(0, Number(grace) || 0);
   }
 
   function setWarn(on) {
@@ -2133,9 +3173,9 @@ cat > public/speed-ui.js <<'UI'
     const { game, mode, ready } = current;
     if (!ready || !game.speed?.active || game.result) return;
 
-    const left = mode === "online"
+    const left = Math.min(Speed.LIMIT, mode === "online"
       ? Math.max(0, onlineDeadline - now)
-      : Speed.remaining(game, now);
+      : Speed.remaining(game, now));
 
     setRing(Math.max(0, Math.min(1, left / Speed.LIMIT)));
     setText((Math.ceil(left / 100) / 10).toFixed(1));
@@ -2222,17 +3262,15 @@ cat > public/speed-ui.js <<'UI'
     if (!won) icon = result.winner === "O" ? "lose" : "loseX";
     $("victoryIcon").innerHTML = ICONS[icon];
 
-    const names = mode === "local"
-      ? { X: "Player 1", O: "Player 2" }
-      : mode === "ai" ? { X: "You", O: "Computer" }
-      : { X: mySymbol === "X" ? "You" : "Rival", O: mySymbol === "O" ? "You" : "Rival" };
+    const names = typeof SpeedUI.names === "function"
+      ? SpeedUI.names()
+      : { X: "Player 1", O: "Player 2" };
 
     $("victoryTitle").textContent =
       mode === "local" ? names[result.winner] + " wins" :
-      won ? "You win" :
-      mode === "ai" ? "Computer wins" : "Rival wins";
+      won ? "You win" : names[result.winner] + " wins";
 
-    const reasons = { classic: "Three in a row", speed: "Won on speed", timeout: "Won on time" };
+    const reasons = { classic: game.infinity ? "Infinity line" : "Three in a row", speed: "Won on speed", timeout: "Won on time" };
     $("victoryReason").textContent = reasons[result.reason] || "Match over";
 
     let detail = "";
@@ -2290,7 +3328,7 @@ cat > public/speed-ui.js <<'UI'
     } catch {}
   }
 
-  window.SpeedUI = { render, stop, sync, playBars, onWarn: null, _bars: null };
+  window.SpeedUI = { render, stop, sync, playBars, onWarn: null, names: null, _bars: null };
   loadStats();
   setInterval(loadStats, 60000);
 })();
@@ -2301,9 +3339,8 @@ cat > public/game.js <<'GAME'
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const ICE = "#3df5e4";
-  const ROSE = "#ff5aa5";
-  const VOLT = "#ffcf3d";
+  const { sfx, haptic, HAPTIC } = Sound;
+  const INTRO_MS = 1300;
 
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const socket = typeof window.io === "function" ? window.io() : null;
@@ -2319,6 +3356,11 @@ cat > public/game.js <<'GAME'
   let ready = false;
   let rematch = [];
 
+  let seats = { X: null, O: null };
+  let introTimer = null;
+  let introUntil = 0;
+  let lastReward = null;
+
   let aiTimer = null;
   let aiThinking = false;
   let pendingMove = false;
@@ -2330,15 +3372,14 @@ cat > public/game.js <<'GAME'
     get(k) { try { return localStorage.getItem(k); } catch { return null; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch {} }
   };
-  let soundEnabled = store.get("xo-sound") !== "off";
-  let celebrationFrame = 0;
+  let infinityPref = store.get("xo-mode") === "infinity";
   let version = 0;
   let moveRequest = 0;
 
   // ------------------------------------------------------------
   // Touch feedback: react on pointerdown, not on click
   // ------------------------------------------------------------
-  const PRESSABLE = ".btn, .icon-btn, .chip-btn, .cell";
+  const PRESSABLE = ".btn, .icon-btn, .chip-btn, .cell, .profile-bar, .swatch, .emotes button, .avatar-grid button";
   let pressed = null;
 
   function release() {
@@ -2352,7 +3393,7 @@ cat > public/game.js <<'GAME'
     release();
     pressed = target;
     target.classList.add("is-pressed");
-    unlockAudio();
+    Sound.unlock();
   }, { passive: true });
   ["pointerup", "pointercancel", "pointerleave"].forEach(type =>
     document.addEventListener(type, release, { passive: true })
@@ -2361,99 +3402,175 @@ cat > public/game.js <<'GAME'
     if (event.target.closest(PRESSABLE)) event.preventDefault();
   });
 
-  function haptic(pattern) {
-    if (!soundEnabled) return;
-    try { navigator.vibrate?.(pattern); } catch {}
-  }
-
   // ------------------------------------------------------------
-  // Sound: small Web Audio synth (no files to download)
+  // Sound toggle (audio + haptics live in sound.js)
   // ------------------------------------------------------------
-  let audio = null;
-  let master = null;
-
-  function unlockAudio() {
-    if (!soundEnabled) return;
-    try {
-      const Context = window.AudioContext || window.webkitAudioContext;
-      if (!Context) return;
-      if (!audio) {
-        audio = new Context({ latencyHint: "interactive" });
-        master = audio.createDynamicsCompressor();
-        master.threshold.value = -14;
-        master.ratio.value = 6;
-        const out = audio.createGain();
-        out.gain.value = .9;
-        master.connect(out);
-        out.connect(audio.destination);
-      }
-      if (audio.state === "suspended") audio.resume().catch(() => {});
-    } catch {}
-  }
-
-  function voice({ freq, to = null, type = "sine", at = 0, dur = .16, vol = .16, attack = .006 }) {
-    if (!soundEnabled || !audio || audio.state !== "running") return;
-    try {
-      const t = audio.currentTime + at;
-      const osc = audio.createOscillator();
-      const gain = audio.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, t);
-      if (to) osc.frequency.exponentialRampToValueAtTime(to, t + dur * .8);
-      gain.gain.setValueAtTime(.0001, t);
-      gain.gain.exponentialRampToValueAtTime(vol, t + attack);
-      gain.gain.exponentialRampToValueAtTime(.0001, t + dur);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start(t);
-      osc.stop(t + dur + .03);
-    } catch {}
-  }
-
-  const sfx = {
-    x() {
-      voice({ freq: 880, to: 1320, type: "triangle", dur: .12, vol: .14 });
-      voice({ freq: 1760, type: "sine", at: .02, dur: .08, vol: .05 });
-    },
-    o() {
-      voice({ freq: 520, to: 780, type: "triangle", dur: .14, vol: .15 });
-      voice({ freq: 1040, type: "sine", at: .02, dur: .09, vol: .05 });
-    },
-    ui() { voice({ freq: 660, type: "sine", dur: .07, vol: .06 }); },
-    tick(n) { voice({ freq: n <= 2 ? 1180 : 940, type: "square", dur: .05, vol: .035, attack: .002 }); },
-    win() {
-      [523, 659, 784, 1047, 1319].forEach((f, i) => {
-        voice({ freq: f, type: "triangle", at: i * .085, dur: .3, vol: .13 });
-        voice({ freq: f * 2, type: "sine", at: i * .085 + .01, dur: .2, vol: .03 });
-      });
-    },
-    speed() {
-      voice({ freq: 300, to: 2200, type: "sawtooth", dur: .28, vol: .05 });
-      [784, 1047, 1568].forEach((f, i) => voice({ freq: f, type: "triangle", at: .2 + i * .08, dur: .26, vol: .12 }));
-    },
-    lose() {
-      [392, 330, 262].forEach((f, i) => voice({ freq: f, to: f * .94, type: "triangle", at: i * .13, dur: .28, vol: .12 }));
-    }
-  };
-
   function setSoundButton() {
-    $("soundWaves").toggleAttribute("hidden", !soundEnabled);
-    $("mutedIcon").toggleAttribute("hidden", soundEnabled);
-    $("sound").setAttribute("aria-pressed", String(soundEnabled));
-    $("sound").setAttribute("aria-label", soundEnabled ? "Sound on" : "Sound off");
+    const on = Sound.enabled;
+    $("soundWaves").toggleAttribute("hidden", !on);
+    $("mutedIcon").toggleAttribute("hidden", on);
+    $("sound").setAttribute("aria-pressed", String(on));
+    $("sound").setAttribute("aria-label", on ? "Sound on" : "Sound off");
   }
 
   $("sound").onclick = () => {
-    soundEnabled = !soundEnabled;
-    store.set("xo-sound", soundEnabled ? "on" : "off");
+    Sound.setEnabled(!Sound.enabled);
     setSoundButton();
-    if (soundEnabled) {
-      unlockAudio();
+    if (Sound.enabled) {
       sfx.ui();
       haptic(8);
     }
   };
   setSoundButton();
+
+  // ------------------------------------------------------------
+  // Themes: CSS variables only, so switching never shifts layout
+  // ------------------------------------------------------------
+  const THEMES = ["ice", "gold", "crimson", "emerald"];
+  let palette = { X: [], O: [], volt: "#ffcf3d" };
+
+  function readPalette() {
+    const css = getComputedStyle(document.documentElement);
+    const v = name => css.getPropertyValue(name).trim();
+    palette = {
+      X: [v("--ice"), v("--x-1"), v("--x-2"), v("--x-3")],
+      O: [v("--rose"), v("--o-1"), v("--o-2"), v("--o-3")],
+      volt: v("--volt"),
+      ink: v("--ink")
+    };
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta && palette.ink) meta.setAttribute("content", palette.ink);
+  }
+
+  function applyTheme(id, save = true) {
+    if (!THEMES.includes(id)) id = "ice";
+    document.documentElement.dataset.theme = id;
+    if (save) store.set("xo-theme", id);
+    document.querySelectorAll("[data-theme-pick]").forEach(button =>
+      button.setAttribute("aria-checked", String(button.dataset.themePick === id)));
+    readPalette();
+  }
+
+  document.querySelectorAll("[data-theme-pick]").forEach(button => {
+    button.onclick = () => {
+      if (document.documentElement.dataset.theme === button.dataset.themePick) return;
+      applyTheme(button.dataset.themePick);
+      sfx.ui();
+      haptic(6);
+      FX.sparkAt(button, [palette.X[0], palette.O[0], palette.volt], 10);
+    };
+  });
+  applyTheme(store.get("xo-theme") || "ice", false);
+
+  // ------------------------------------------------------------
+  // Mode toggle: Speed Clash (default) or Infinity
+  // ------------------------------------------------------------
+  const BLURBS = {
+    speed: "Tic tac toe on a 15-second clock. No line at the end? The faster player wins.",
+    infinity: "Only your last 3 marks stay on the board. Your oldest fades out as you place a 4th. No draws, ever."
+  };
+  const modeButtons = [...document.querySelectorAll("[data-mode]")];
+  function setModePref(infinity, save = true) {
+    infinityPref = infinity;
+    if (save) store.set("xo-mode", infinity ? "infinity" : "speed");
+    modeButtons.forEach(button => {
+      const on = (button.dataset.mode === "infinity") === infinity;
+      button.classList.toggle("selected", on);
+      button.setAttribute("aria-checked", String(on));
+    });
+    document.querySelector(".mode-toggle").style.setProperty("--m", infinity ? 1 : 0);
+    $("modeBlurb").textContent = BLURBS[infinity ? "infinity" : "speed"];
+  }
+  modeButtons.forEach(button => {
+    button.onclick = () => {
+      const infinity = button.dataset.mode === "infinity";
+      if (infinity === infinityPref) return;
+      setModePref(infinity);
+      sfx.ui();
+      haptic(6);
+    };
+  });
+  setModePref(infinityPref, false);
+
+  // ------------------------------------------------------------
+  // Player profile (nickname, avatar, secret token) + ranked stats
+  // ------------------------------------------------------------
+  function randomToken() {
+    const bytes = new Uint8Array(24);
+    (window.crypto || window.msCrypto).getRandomValues(bytes);
+    return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  const NICKS = ["Blaze", "Nova", "Pixel", "Volt", "Comet", "Ace", "Rogue", "Echo", "Jinx", "Turbo"];
+  let profile = (() => {
+    let saved = null;
+    try { saved = JSON.parse(store.get("xo-profile") || "null"); } catch {}
+    const value = {
+      name: Ranks.cleanName(saved?.name) || NICKS[Math.floor(Math.random() * NICKS.length)] + Math.floor(10 + Math.random() * 90),
+      avatar: Ranks.cleanAvatar(saved?.avatar ?? Math.floor(Math.random() * Ranks.AVATARS.length)),
+      token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken()
+    };
+    store.set("xo-profile", JSON.stringify(value));
+    return value;
+  })();
+
+  let stats = (() => {
+    try { return JSON.parse(store.get("xo-stats") || "null"); } catch { return null; }
+  })() || { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
+
+  function profilePayload() {
+    return { token: profile.token, name: profile.name, avatar: profile.avatar };
+  }
+
+  function setAvatar(el, avatar) {
+    if (avatar === "ai") {
+      el.dataset.avatar = "ai";
+      el.textContent = "🤖";
+    } else if (avatar === null || avatar === undefined) {
+      el.dataset.avatar = "6";
+      el.textContent = "❔";
+    } else {
+      const index = Ranks.cleanAvatar(avatar);
+      el.dataset.avatar = String(index);
+      el.textContent = Ranks.AVATARS[index];
+    }
+  }
+
+  function setRank(el, tierId) {
+    const tier = Ranks.TIERS.find(t => t.id === tierId) || Ranks.TIERS[0];
+    el.dataset.tier = tier.id;
+    const label = el.querySelector("span");
+    if (label) label.textContent = tier.name;
+  }
+
+  function updateHome() {
+    const tier = Ranks.tier(stats.trophies);
+    setAvatar($("homeAvatar"), profile.avatar);
+    $("homeName").textContent = profile.name;
+    setRank($("homeRank"), tier.id);
+    $("homeProgress").parentElement.dataset.tier = tier.id;
+    $("homeProgress").style.setProperty("--p", tier.progress.toFixed(3));
+    $("homeTrophies").textContent = Number(stats.trophies || 0).toLocaleString();
+    $("homeStreak").hidden = !(stats.streak > 0);
+    $("homeStreak").classList.toggle("hot", stats.streak >= 3);
+    $("homeStreakValue").textContent = stats.streak || 0;
+  }
+
+  function setStats(next) {
+    if (!next) return;
+    const before = Ranks.tier(stats.trophies).index;
+    stats = {
+      trophies: next.trophies || 0,
+      wins: next.wins || 0,
+      losses: next.losses || 0,
+      streak: next.streak || 0,
+      bestStreak: next.bestStreak || 0
+    };
+    store.set("xo-stats", JSON.stringify(stats));
+    updateHome();
+    return Ranks.tier(stats.trophies).index > before;
+  }
+  updateHome();
 
   // ------------------------------------------------------------
   // Screens and toast
@@ -2495,7 +3612,7 @@ cat > public/game.js <<'GAME'
     X:
       '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
       '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowx)" stroke="none"/>' +
-      '<path class="after" d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17"/>' +
+      '<path class="after xs" d="M27 31L73 77M73 31L27 77" stroke-width="17"/>' +
       '<path class="draw" pathLength="1" d="M27 27L73 73" stroke="url(#gx)" stroke-width="17"/>' +
       '<path class="draw d2" pathLength="1" d="M73 27L27 73" stroke="url(#gx)" stroke-width="17"/>' +
       '<path class="after" d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2"/>' +
@@ -2503,7 +3620,7 @@ cat > public/game.js <<'GAME'
     O:
       '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
       '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowo)" stroke="none"/>' +
-      '<circle class="after" cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16"/>' +
+      '<circle class="after os" cx="50" cy="54" r="25" stroke-width="16"/>' +
       '<circle class="draw" pathLength="1" cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" transform="rotate(-120 50 50)"/>' +
       '<path class="after" d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2"/>' +
       "</svg>"
@@ -2515,6 +3632,21 @@ cat > public/game.js <<'GAME'
     cell.className = "cell";
     cell.style.removeProperty("--wi");
     cell.dataset.mark = "";
+  }
+
+  // Infinity: the oldest mark shrinks away instead of blinking out.
+  function vanishMark(index) {
+    const cell = cells[index];
+    const mark = cell.querySelector(".mark");
+    cell.dataset.mark = "";
+    cell.className = "cell";
+    if (!mark || reducedMotion) {
+      cell.replaceChildren();
+      return;
+    }
+    mark.classList.add("vanish");
+    sfx.vanish();
+    setTimeout(() => { if (mark.parentNode) mark.remove(); }, 300);
   }
 
   function drawMark(index, symbol) {
@@ -2539,84 +3671,7 @@ cat > public/game.js <<'GAME'
     $("board").appendChild(cell);
   }
 
-  // ------------------------------------------------------------
-  // Confetti (canvas, only runs for ~2.4s after a win)
-  // ------------------------------------------------------------
-  const canvas = $("confetti");
-  const ctx = canvas.getContext("2d");
-
-  function resizeCanvas() {
-    if (!ctx) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(innerWidth * ratio);
-    canvas.height = Math.round(innerHeight * ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  }
-
-  function stopConfetti() {
-    cancelAnimationFrame(celebrationFrame);
-    celebrationFrame = 0;
-    if (ctx) ctx.clearRect(0, 0, innerWidth, innerHeight);
-  }
-
-  function celebrate(palette) {
-    if (!ctx || reducedMotion) return;
-    stopConfetti();
-    resizeCanvas();
-    const colors = palette || [ICE, ROSE, VOLT, "#ffffff", "#9b87ff"];
-    const box = $("boardShell").getBoundingClientRect();
-    const ox = box.left + box.width / 2;
-    const oy = box.top + box.height * .45;
-    const particles = Array.from({ length: 90 }, (_, i) => {
-      const angle = -Math.PI / 2 + (Math.random() - .5) * 2.2;
-      const speed = 380 + Math.random() * 520;
-      return {
-        x: ox, y: oy,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        w: 6 + Math.random() * 6,
-        h: 3 + Math.random() * 4,
-        a: Math.random() * 6.28,
-        spin: (Math.random() - .5) * 14,
-        flip: Math.random() * 6.28,
-        color: colors[i % colors.length]
-      };
-    });
-
-    const started = performance.now();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    let last = started;
-
-    function frame(now) {
-      const dt = Math.min((now - last) / 1000, .033);
-      last = now;
-      const t = (now - started) / 1000;
-      ctx.clearRect(0, 0, innerWidth, innerHeight);
-      ctx.globalAlpha = Math.max(0, Math.min(1, (2.4 - t) * 2.2));
-      for (const p of particles) {
-        p.vx *= .985;
-        p.vy = p.vy * .985 + 900 * dt;
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.a += p.spin * dt;
-        p.flip += 9 * dt;
-        const c = Math.cos(p.a) * dpr, s = Math.sin(p.a) * dpr, sy = Math.cos(p.flip);
-        ctx.setTransform(c, s, -s * sy, c * sy, p.x * dpr, p.y * dpr);
-        ctx.fillStyle = p.color;
-        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.globalAlpha = 1;
-      if (t < 2.4) celebrationFrame = requestAnimationFrame(frame);
-      else stopConfetti();
-    }
-    celebrationFrame = requestAnimationFrame(frame);
-  }
-
-  window.addEventListener("resize", () => {
-    if (celebrationFrame) resizeCanvas();
-    drawWinningLine();
-  });
+  window.addEventListener("resize", () => drawWinningLine(), { passive: true });
 
   // ------------------------------------------------------------
   // Winning line, measured from the real cell positions
@@ -2673,7 +3728,7 @@ cat > public/game.js <<'GAME'
     clearTimeout(sheetTimer);
     aiThinking = false;
     pendingMove = false;
-    stopConfetti();
+    FX.stop();
   }
 
   // ------------------------------------------------------------
@@ -2694,6 +3749,23 @@ cat > public/game.js <<'GAME'
     scrim.classList.add("open");
     setTimeout(() => SpeedUI.playBars(), 60);
     updateSheetButtons();
+    renderReward();
+  }
+
+  // Trophy change for online matches (arrives from the server).
+  function renderReward() {
+    const chip = $("rewardChip");
+    if (mode !== "online" || !lastReward || !game.result || lastReward.round !== game.round || lastReward.code !== roomCode) {
+      chip.hidden = true;
+      return;
+    }
+    const { delta, profile: p } = lastReward;
+    const parts = [delta === 0 && !lastReward.won ? "No trophies lost" : (delta >= 0 ? "+" : "−") + Math.abs(delta) + " 🏆"];
+    if (p.streak > 1) parts.push("🔥 " + p.streak + " streak");
+    parts.push(Ranks.tier(p.trophies).name);
+    chip.textContent = parts.join("  ·  ");
+    chip.classList.toggle("loss", delta < 0 || !lastReward.won);
+    chip.hidden = false;
   }
 
   function closeSheet(instant = false) {
@@ -2752,7 +3824,29 @@ cat > public/game.js <<'GAME'
   function names() {
     if (mode === "local") return { X: "Player 1", O: "Player 2" };
     if (mode === "ai") return { X: "You", O: "Computer" };
-    return { X: mySymbol === "X" ? "You" : "Rival", O: mySymbol === "O" ? "You" : "Rival" };
+    const rival = symbol => seats[symbol]?.name || "Rival";
+    return { X: mySymbol === "X" ? "You" : rival("X"), O: mySymbol === "O" ? "You" : rival("O") };
+  }
+  SpeedUI.names = names;
+
+  const AI_TIER = { easy: "bronze", medium: "gold", hard: "neon" };
+
+  // Who sits behind each plate: name, avatar and rank tier.
+  function players() {
+    const me = { name: profile.name, avatar: profile.avatar, tier: Ranks.tier(stats.trophies).id };
+    if (mode === "ai") return { X: me, O: { name: "Computer", avatar: "ai", tier: AI_TIER[difficulty] } };
+    if (mode === "local") {
+      return {
+        X: { name: "Player 1", avatar: profile.avatar, tier: null },
+        O: { name: "Player 2", avatar: (profile.avatar + 4) % Ranks.AVATARS.length, tier: null }
+      };
+    }
+    const seat = symbol => {
+      const value = seats[symbol];
+      if (!value) return { name: "Waiting…", avatar: null, tier: null };
+      return { name: value.name, avatar: value.avatar, tier: value.tier };
+    };
+    return { X: seat("X"), O: seat("O") };
   }
 
   function statusText() {
@@ -2768,11 +3862,12 @@ cat > public/game.js <<'GAME'
     if (mode === "ai") return aiThinking || game.turn === "O" ? "Computer is thinking…" : "Your turn";
     if (mode === "local") return n[game.turn] + ", your turn";
     if (pendingMove) return "Sending your move…";
-    return game.turn === mySymbol ? "Your turn" : "Rival's turn";
+    return game.turn === mySymbol ? "Your turn" : n[game.turn] + "'s turn";
   }
 
   function canPlay(index) {
     if (mode === "home" || game.result || game.board[index] || aiThinking || pendingMove) return false;
+    if (performance.now() < introUntil) return false;
     if (mode === "ai") return game.turn === "X";
     if (mode === "online") return Boolean(socket?.connected && ready && mySymbol === game.turn);
     return true;
@@ -2800,15 +3895,22 @@ cat > public/game.js <<'GAME'
     setScore("X");
     setScore("O");
     $("scoreD").textContent = game.round;
-    $("round").textContent = "Round " + game.round;
+    $("round").textContent = "Round " + game.round + (game.infinity ? " · ∞ Infinity" : " · ⚡ Speed Clash");
 
     SpeedUI.render(game, mode, mySymbol, ready);
 
     $("status").textContent = statusText();
 
-    const n = names();
-    $("labelX").textContent = n.X;
-    $("labelO").textContent = n.O;
+    const who = players();
+    for (const symbol of ["X", "O"]) {
+      const label = $("label" + symbol);
+      if (label.textContent !== who[symbol].name) label.textContent = who[symbol].name;
+      setAvatar($("avatar" + symbol), who[symbol].avatar);
+      const dot = $("tier" + symbol);
+      dot.hidden = !who[symbol].tier;
+      if (who[symbol].tier) dot.dataset.tier = who[symbol].tier;
+    }
+    $("emotes").hidden = !(mode === "online" && ready);
 
     const live = !game.result && (mode !== "online" || ready);
     $("cardX").classList.toggle("active", live && game.turn === "X");
@@ -2816,16 +3918,21 @@ cat > public/game.js <<'GAME'
     $("cardX").classList.toggle("idle", live && game.turn !== "X");
     $("cardO").classList.toggle("idle", live && game.turn !== "O");
 
-    $("match").style.setProperty("--turn", game.turn === "X" ? ICE : ROSE);
+    $("match").style.setProperty("--turn", game.turn === "X" ? "var(--ice)" : "var(--rose)");
+    $("boardShell").dataset.turn = game.turn;
 
     const winLine = game.result?.line || null;
-    const winColor = game.result?.winner === "O" ? ROSE : game.result?.reason === "speed" ? VOLT : ICE;
+    const winColor = game.result?.winner === "O" ? "var(--rose)" : game.result?.reason === "speed" ? "var(--volt)" : "var(--ice)";
     $("boardShell").style.setProperty("--wc", winColor);
+
+    // Infinity: warn which mark disappears when the player to move places a 4th.
+    const fade = live ? XO.fading(game) : -1;
 
     cells.forEach((cell, index) => {
       const value = game.board[index];
       if (cell.dataset.mark !== value) {
         if (value) drawMark(index, value);
+        else if (game.infinity && cell.dataset.mark) vanishMark(index);
         else clearMark(index);
       }
       cell.disabled = !canPlay(index);
@@ -2833,7 +3940,8 @@ cat > public/game.js <<'GAME'
       if (inLine) cell.style.setProperty("--wi", winLine.indexOf(index));
       cell.classList.toggle("win", inLine);
       cell.classList.toggle("dim", Boolean(winLine) && !inLine);
-      cell.setAttribute("aria-label", "Square " + (index + 1) + ", " + (value || "empty"));
+      cell.classList.toggle("fading", index === fade);
+      cell.setAttribute("aria-label", "Square " + (index + 1) + ", " + (value ? value + (index === fade ? ", fading" : "") : "empty"));
     });
 
     drawWinningLine();
@@ -2874,13 +3982,12 @@ cat > public/game.js <<'GAME'
 
     if (won) {
       reason === "speed" ? sfx.speed() : sfx.win();
-      haptic([18, 50, 18, 50, 40]);
-      setTimeout(() => celebrate(
-        winner === "X" ? [ICE, "#e9fffd", VOLT, "#20c9d6"] : [ROSE, "#fff0f8", VOLT, "#f2388f"]
-      ), reason === "classic" ? 380 : 120);
+      haptic(HAPTIC.win);
+      const colors = [...palette[winner], palette.volt, "#ffffff"];
+      setTimeout(() => FX.celebrate($("boardShell"), colors), reason === "classic" ? 380 : 120);
     } else {
       sfx.lose();
-      haptic([60, 40, 60]);
+      haptic(HAPTIC.lose);
     }
 
     clearTimeout(sheetTimer);
@@ -2900,14 +4007,48 @@ cat > public/game.js <<'GAME'
     showScreen("match");
   }
 
+  // ------------------------------------------------------------
+  // VS Clash intro (~1.2s), shown when an online or AI match begins
+  // ------------------------------------------------------------
+  function showIntro(who, infinity) {
+    const overlay = $("vsIntro");
+    clearTimeout(introTimer);
+    for (const symbol of ["X", "O"]) {
+      setAvatar($("vsAvatar" + symbol), who[symbol].avatar);
+      $("vsName" + symbol).textContent = who[symbol].name;
+      const badge = $("vsRank" + symbol);
+      badge.hidden = !who[symbol].tier;
+      if (who[symbol].tier) setRank(badge, who[symbol].tier);
+    }
+    $("vsMode").textContent = infinity ? "∞ Infinity Mode" : "⚡ Speed Clash · 15s";
+    introUntil = performance.now() + (reducedMotion ? 400 : INTRO_MS - 60);
+    overlay.hidden = false;
+    overlay.classList.remove("play");
+    void overlay.offsetWidth;
+    overlay.classList.add("play");
+    sfx.whoosh();
+    haptic([12, 60, 24]);
+    introTimer = setTimeout(hideIntro, reducedMotion ? 400 : INTRO_MS);
+  }
+
+  function hideIntro() {
+    clearTimeout(introTimer);
+    introUntil = 0;
+    $("vsIntro").hidden = true;
+    $("vsIntro").classList.remove("play");
+    if (mode !== "home") render();
+  }
+
   function startLocal(type) {
     if (joining || mode !== "home") return;
     cancelPending();
     mode = type;
-    game = XO.createGame();
-    Speed.start(game, performance.now());
+    game = XO.createGame({ infinity: infinityPref });
+    // The computer match opens with the VS intro; the clock waits for it.
+    Speed.start(game, performance.now(), type === "ai" ? INTRO_MS : 0);
     mySymbol = null;
     roomCode = null;
+    seats = { X: null, O: null };
     ready = true;
 
     $("roomPanel").hidden = true;
@@ -2915,6 +4056,7 @@ cat > public/game.js <<'GAME'
     $("levels").hidden = type !== "ai";
     enterMatch(type === "ai" ? "Vs computer" : "Pass and play");
     message();
+    if (type === "ai") showIntro(players(), game.infinity);
     render();
   }
 
@@ -2924,7 +4066,7 @@ cat > public/game.js <<'GAME'
     closeSheet();
 
     if (resetScores) {
-      game = XO.createGame();
+      game = XO.createGame({ infinity: game.infinity });
       lastScores.X = 0;
       lastScores.O = 0;
     } else if (game.result) {
@@ -2933,6 +4075,7 @@ cat > public/game.js <<'GAME'
       game.board = Array(9).fill("");
       game.result = null;
       game.turn = mode === "local" && game.round % 2 === 0 ? "O" : "X";
+      if (game.infinity) game.queue = { X: [], O: [] };
     }
     cells.forEach((_, i) => clearMark(i));
     Speed.start(game, performance.now());
@@ -2956,7 +4099,7 @@ cat > public/game.js <<'GAME'
     aiTimer = setTimeout(() => {
       $("cardO").classList.remove("thinking");
       if (currentVersion !== version || mode !== "ai" || game.result || game.turn !== "O") return;
-      const index = XO.computerMove(game.board, difficulty);
+      const index = XO.computerMove(game.board, difficulty, game.infinity ? { queues: game.queue } : {});
       aiThinking = false;
       if (index === null) return;
 
@@ -2964,6 +4107,7 @@ cat > public/game.js <<'GAME'
       if (decision.accepted) {
         sfx.o();
         render();
+        FX.sparkAt(cells[index], palette.O, 12);
         if (game.result) gameFinished();
       } else if (decision.changed) {
         render();
@@ -2974,9 +4118,12 @@ cat > public/game.js <<'GAME'
 
   function play(index) {
     if (!canPlay(index)) return;
-    unlockAudio();
+    Sound.unlock();
 
     if (mode === "online") {
+      // Instant feedback while the server confirms.
+      sfx.tap();
+      FX.sparkAt(cells[index], palette[mySymbol], 10);
       sendMove(index);
       return;
     }
@@ -2992,8 +4139,9 @@ cat > public/game.js <<'GAME'
     }
 
     sfx[symbol === "X" ? "x" : "o"]();
-    haptic(9);
+    haptic(HAPTIC.tap);
     render();
+    FX.sparkAt(cells[index], palette[symbol], 16);
 
     if (game.result) {
       gameFinished();
@@ -3051,7 +4199,7 @@ cat > public/game.js <<'GAME'
     updateNetwork();
   }
 
-  function requestRoom(event, code) {
+  function requestRoom(event, payload) {
     if (mode !== "home" || joining) return;
     if (!socket?.connected) {
       message(socket ? "Not connected to the game server yet. Try again in a moment." : "Online play works when the game runs on your server. Try the computer here.", 3200);
@@ -3060,7 +4208,7 @@ cat > public/game.js <<'GAME'
     joining = true;
     updateNetwork();
     message("Connecting…", 10000);
-    socket.emit(event, code);
+    socket.emit(event, payload);
 
     clearTimeout(joinTimer);
     joinTimer = setTimeout(() => {
@@ -3077,7 +4225,7 @@ cat > public/game.js <<'GAME'
     pendingMove = true;
     const request = ++moveRequest;
     const currentVersion = version;
-    haptic(9);
+    haptic(HAPTIC.tap);
     render();
 
     socket.timeout(5000).emit(
@@ -3107,6 +4255,11 @@ cat > public/game.js <<'GAME'
     quickRoom = false;
     ready = false;
     rematch = [];
+    seats = { X: null, O: null };
+    lastReward = null;
+    hideIntro();
+    $("emoteLayer").replaceChildren();
+    $("emotes").hidden = true;
 
     cells.forEach((_, i) => clearMark(i));
     $("winLine").classList.remove("show");
@@ -3125,8 +4278,8 @@ cat > public/game.js <<'GAME'
     returnHome();
   };
 
-  $("quick").onclick = () => { sfx.ui(); requestRoom("quick"); };
-  $("create").onclick = () => { sfx.ui(); requestRoom("create"); };
+  $("quick").onclick = () => { sfx.ui(); requestRoom("quick", { infinity: infinityPref, profile: profilePayload() }); };
+  $("create").onclick = () => { sfx.ui(); requestRoom("create", { infinity: infinityPref, profile: profilePayload() }); };
 
   $("joinToggle").onclick = () => {
     const form = $("joinForm");
@@ -3148,11 +4301,28 @@ cat > public/game.js <<'GAME'
       return;
     }
     $("roomInput").blur();
-    requestRoom("join", code);
+    requestRoom("join", { code, profile: profilePayload() });
   };
 
   if (socket) {
-    socket.on("connect", () => updateNetwork());
+    socket.on("connect", () => {
+      updateNetwork();
+      socket.emit("hello", profilePayload());
+    });
+    socket.on("profile", data => { if (data) setStats(data); });
+    socket.on("reward", data => {
+      if (mode !== "online" || !data?.profile) return;
+      lastReward = { ...data, code: roomCode };
+      const promoted = setStats(data.profile);
+      if (promoted) setTimeout(() => message("Promoted to " + Ranks.tier(data.profile.trophies).name + "!", 3200), 1400);
+      if (sheetOpen) renderReward();
+    });
+    socket.on("emote", data => {
+      if (mode !== "online" || !data || !Number.isInteger(data.index)) return;
+      floatEmote(data.index, data.symbol);
+      sfx.emote();
+      haptic(HAPTIC.emote);
+    });
     socket.on("connect_error", () => { finishJoining(); updateNetwork(); });
     socket.on("disconnect", () => {
       finishJoining();
@@ -3174,14 +4344,16 @@ cat > public/game.js <<'GAME'
       quickRoom = data.quick;
       ready = false;
       rematch = [];
-      game = XO.createGame();
+      game = XO.createGame({ infinity: Boolean(data.infinity) });
+      seats = { X: null, O: null };
+      lastReward = null;
 
       $("levels").hidden = true;
       $("invite").hidden = quickRoom;
       $("roomPanel").hidden = quickRoom;
       $("roomCode").textContent = roomCode;
       enterMatch(quickRoom ? "Online match" : "Private room");
-      message("You play " + mySymbol);
+      message("You play " + mySymbol + (data.infinity ? " · Infinity Mode" : ""));
       render();
     });
 
@@ -3198,21 +4370,23 @@ cat > public/game.js <<'GAME'
 
       const wasReady = ready;
       game = state.game;
-      SpeedUI.sync(state.remainingMs);
+      SpeedUI.sync(state.remainingMs, state.graceMs);
       ready = state.ready;
       rematch = state.rematch;
+      if (state.players) seats = state.players;
       pendingMove = false;
 
       if (ready && !wasReady) {
         $("roomPanel").hidden = true;
-        message("Player found. You play " + mySymbol);
-        haptic([10, 40, 10]);
+        message();
+        if (state.graceMs > 0) showIntro(players(), game.infinity);
       }
 
       const freshResult = Boolean(game.result) && (!old.result || newRound);
 
+      let placed = -1;
       if (!newRound) {
-        const placed = game.board.findIndex((v, i) => v && !old.board[i]);
+        placed = game.board.findIndex((v, i) => v && !old.board[i]);
         if (placed >= 0) sfx[game.board[placed] === "X" ? "x" : "o"]();
       }
 
@@ -3221,6 +4395,7 @@ cat > public/game.js <<'GAME'
       }
 
       render();
+      if (placed >= 0) FX.sparkAt(cells[placed], palette[game.board[placed]], game.board[placed] === mySymbol ? 8 : 14);
       if (freshResult) gameFinished();
     });
 
@@ -3270,21 +4445,23 @@ cat > public/game.js <<'GAME'
 
   // Keys 1–9 still work with a keyboard
   document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && openModalEl) { closeModal(); return; }
     if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target instanceof HTMLInputElement) return;
     if (mode === "home") return;
     if (/^[1-9]$/.test(event.key)) play(Number(event.key) - 1);
     if (event.key === "Escape" && sheetOpen) closeSheet();
   });
 
-  // Countdown ticks for the last five seconds of a human turn
+  // Heartbeat for the last five seconds of a human turn
   SpeedUI.onWarn = (second) => {
     const humanTurn =
       mode === "local" ||
       (mode === "ai" && game.turn === "X") ||
       (mode === "online" && game.turn === mySymbol);
     if (!humanTurn) return;
-    sfx.tick(second);
-    if (second <= 3) haptic(5);
+    sfx.heartbeat(second);
+    if (second === 5) haptic(HAPTIC.warn);
+    else if (second <= 3) haptic(HAPTIC.tick);
   };
 
   // Local timeout check
@@ -3303,24 +4480,830 @@ cat > public/game.js <<'GAME'
     if (document.visibilityState === "visible" && mode === "online" && socket?.connected) socket.emit("sync");
   });
 
+  // ------------------------------------------------------------
+  // Quick emotes (online only; the server rate-limits too)
+  // ------------------------------------------------------------
+  const EMOTE_GAP = 850;
+  const sentEmotes = [];
+
+  function floatEmote(index, symbol) {
+    const layer = $("emoteLayer");
+    while (layer.childElementCount >= 6) layer.firstElementChild.remove();
+    const el = document.createElement("span");
+    el.className = "emote-float from-" + (symbol === "O" ? "o" : "x");
+    el.textContent = Ranks.EMOTES[index] || "";
+    el.style.setProperty("--dx", Math.round((Math.random() - .5) * 60) + "px");
+    el.addEventListener("animationend", () => el.remove(), { once: true });
+    layer.appendChild(el);
+  }
+
+  Ranks.EMOTES.forEach((emoji, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = emoji;
+    button.setAttribute("aria-label", "Send " + emoji);
+    button.onclick = () => {
+      if (mode !== "online" || !ready || !socket?.connected) return;
+      const now = Date.now();
+      while (sentEmotes.length && now - sentEmotes[0] > 10000) sentEmotes.shift();
+      if ($("emotes").classList.contains("cooling") || sentEmotes.length >= 5) return;
+      sentEmotes.push(now);
+      floatEmote(index, mySymbol);
+      sfx.emote();
+      haptic(HAPTIC.emote);
+      socket.emit("emote", index, () => {});
+      $("emotes").classList.add("cooling");
+      setTimeout(() => $("emotes").classList.remove("cooling"), EMOTE_GAP);
+    };
+    $("emotes").appendChild(button);
+  });
+
+  // ------------------------------------------------------------
+  // Modals: profile editor and leaderboard
+  // ------------------------------------------------------------
+  let openModalEl = null;
+  let modalReturn = null;
+
+  function openModal(el) {
+    if (openModalEl) closeModal(true);
+    openModalEl = el;
+    modalReturn = document.activeElement;
+    $("modalScrim").hidden = false;
+    el.hidden = false;
+    void el.offsetWidth;
+    el.classList.add("open");
+    $("modalScrim").classList.add("open");
+    sfx.ui();
+  }
+
+  function closeModal(instant = false) {
+    const el = openModalEl;
+    if (!el) return;
+    openModalEl = null;
+    el.classList.remove("open");
+    $("modalScrim").classList.remove("open");
+    const hide = () => {
+      if (openModalEl === el) return;
+      el.hidden = true;
+      if (!openModalEl) $("modalScrim").hidden = true;
+    };
+    if (instant || reducedMotion) hide();
+    else setTimeout(hide, 260);
+    modalReturn?.focus?.({ preventScroll: true });
+  }
+
+  $("modalScrim").addEventListener("click", () => closeModal());
+  document.querySelectorAll("[data-close]").forEach(button => { button.onclick = () => closeModal(); });
+
+  // Profile editor
+  let draftAvatar = profile.avatar;
+  const avatarButtons = Ranks.AVATARS.map((emoji, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-label", "Avatar " + (index + 1));
+    const face = document.createElement("span");
+    face.className = "avatar";
+    setAvatar(face, index);
+    button.appendChild(face);
+    button.onclick = () => {
+      draftAvatar = index;
+      avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === index)));
+      sfx.ui();
+      haptic(6);
+    };
+    $("avatarGrid").appendChild(button);
+    return button;
+  });
+
+  function fillProfile() {
+    const tier = Ranks.tier(stats.trophies);
+    $("nameInput").value = profile.name;
+    draftAvatar = profile.avatar;
+    avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === draftAvatar)));
+    setRank($("profileRank"), tier.id);
+    $("profileProgress").parentElement.dataset.tier = tier.id;
+    $("profileProgress").style.setProperty("--p", tier.progress.toFixed(3));
+    $("profileNext").textContent = tier.next === null
+      ? "Top tier reached. Stay on top of the leaderboard!"
+      : (tier.next - stats.trophies) + " trophies to " + Ranks.TIERS[tier.index + 1].name;
+    $("pTrophies").textContent = stats.trophies;
+    $("pWins").textContent = stats.wins;
+    $("pStreak").textContent = stats.streak;
+    $("pBest").textContent = stats.bestStreak;
+  }
+
+  $("profileBar").onclick = () => {
+    fillProfile();
+    openModal($("profileModal"));
+  };
+
+  $("profileSave").onclick = () => {
+    const name = Ranks.cleanName($("nameInput").value);
+    if (!name) {
+      message("Pick a nickname first.");
+      $("nameInput").focus();
+      return;
+    }
+    profile = { ...profile, name, avatar: draftAvatar };
+    store.set("xo-profile", JSON.stringify(profile));
+    updateHome();
+    if (socket?.connected) socket.emit("hello", profilePayload());
+    closeModal();
+    haptic(8);
+    message("Profile saved");
+  };
+
+  $("nameInput").addEventListener("keydown", event => {
+    if (event.key === "Enter") $("profileSave").click();
+  });
+
+  // Leaderboard
+  function boardRow(player) {
+    const li = document.createElement("li");
+    const pos = document.createElement("span");
+    pos.className = "pos";
+    pos.textContent = player.rank;
+    const face = document.createElement("span");
+    face.className = "avatar";
+    setAvatar(face, player.avatar);
+    const who = document.createElement("span");
+    who.className = "who";
+    const name = document.createElement("strong");
+    name.textContent = player.name;
+    const meta = document.createElement("small");
+    const avg = player.bestAvgMs ? " · best avg " + (player.bestAvgMs / 1000).toFixed(2) + "s" : "";
+    meta.textContent = player.wins + " W · " + player.losses + " L" + (player.streak > 1 ? " · 🔥" + player.streak : "") + avg;
+    who.append(name, meta);
+    const score = document.createElement("span");
+    score.className = "score";
+    const trophies = document.createElement("span");
+    trophies.className = "trophies";
+    trophies.innerHTML = '<svg aria-hidden="true"><use href="#strophy"/></svg>';
+    const b = document.createElement("b");
+    b.textContent = Number(player.trophies).toLocaleString();
+    trophies.appendChild(b);
+    const badge = document.createElement("span");
+    badge.className = "rank-badge";
+    badge.innerHTML = '<svg aria-hidden="true"><use href="#sshield"/></svg><span></span>';
+    setRank(badge, player.tier);
+    score.append(trophies, badge);
+    li.append(pos, face, who, score);
+    return li;
+  }
+
+  async function loadLeaderboard() {
+    const list = $("boardList");
+    $("boardEmpty").hidden = true;
+    if (!list.childElementCount) {
+      list.replaceChildren(...Array.from({ length: 5 }, () => {
+        const li = document.createElement("li");
+        li.className = "skeleton";
+        return li;
+      }));
+    }
+    try {
+      if (location.protocol === "file:") throw new Error("offline");
+      const response = await fetch("/leaderboard", { cache: "no-store" });
+      if (!response.ok) throw new Error("unavailable");
+      const data = await response.json();
+      const rows = Array.isArray(data.players) ? data.players.slice(0, 25) : [];
+      list.replaceChildren(...rows.map(boardRow));
+      $("boardEmpty").textContent = "No ranked matches yet. Win online to be first!";
+      $("boardEmpty").hidden = rows.length > 0;
+    } catch {
+      list.replaceChildren();
+      $("boardEmpty").textContent = "Leaderboard needs a connection. Try again soon.";
+      $("boardEmpty").hidden = false;
+    }
+  }
+
+  $("leaderboardBtn").onclick = () => {
+    openModal($("leaderboardModal"));
+    loadLeaderboard();
+  };
+
+  // ------------------------------------------------------------
+  // PWA: service worker + Install button
+  // ------------------------------------------------------------
+  let installPrompt = null;
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+
+  window.addEventListener("beforeinstallprompt", event => {
+    event.preventDefault();
+    if (standalone) return;
+    installPrompt = event;
+    $("install").hidden = false;
+  });
+  window.addEventListener("appinstalled", () => {
+    installPrompt = null;
+    $("install").hidden = true;
+    message("Installed! Find XO Arena on your home screen.");
+  });
+  $("install").onclick = async () => {
+    if (!installPrompt) return;
+    const prompt = installPrompt;
+    installPrompt = null;
+    $("install").hidden = true;
+    try {
+      await prompt.prompt();
+      await prompt.userChoice;
+    } catch {}
+  };
+
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+    });
+  }
+
   updateNetwork();
 })();
 GAME
 
+cat > public/ranks.js <<'RANKS_JS'
+(function(root, factory) {
+  const ranks = factory();
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = ranks;
+  } else {
+    root.Ranks = ranks;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, () => {
+  "use strict";
+
+  // Shared by the server (authoritative trophies) and the client (display).
+  const TIERS = [
+    { id: "bronze", name: "Bronze", min: 0 },
+    { id: "silver", name: "Silver", min: 100 },
+    { id: "gold", name: "Gold", min: 300 },
+    { id: "diamond", name: "Diamond", min: 600 },
+    { id: "neon", name: "Neon Master", min: 1000 }
+  ];
+
+  const AVATARS = ["🦊", "🤖", "🐉", "👾", "🐯", "🦉", "🥷", "🦄"];
+  const EMOTES = ["🔥", "😂", "👏", "😱", "😎"];
+
+  const WIN_TROPHIES = 30;
+  const LOSS_TROPHIES = 12;
+  const STREAK_BONUS = 5;
+  const STREAK_BONUS_MAX = 20;
+  const NAME_MAX = 16;
+
+  function tier(trophies) {
+    const value = Math.max(0, Number(trophies) || 0);
+    let found = TIERS[0];
+    for (const item of TIERS) {
+      if (value >= item.min) found = item;
+    }
+    const index = TIERS.indexOf(found);
+    const next = TIERS[index + 1] || null;
+    return {
+      id: found.id,
+      name: found.name,
+      index,
+      min: found.min,
+      next: next ? next.min : null,
+      progress: next ? (value - found.min) / (next.min - found.min) : 1
+    };
+  }
+
+  // Strip control characters, collapse whitespace, cap the length.
+  function cleanName(value) {
+    if (typeof value !== "string") return "";
+    const clean = value
+      .normalize("NFC")
+      .replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩<>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return Array.from(clean).slice(0, NAME_MAX).join("").trim();
+  }
+
+  function cleanAvatar(value) {
+    const index = Number(value);
+    return Number.isInteger(index) && index >= 0 && index < AVATARS.length ? index : 0;
+  }
+
+  // Trophy change for one finished online match. `streak` is the streak
+  // before this match.
+  function reward(won, streak) {
+    if (!won) return -LOSS_TROPHIES;
+    const bonus = Math.min(STREAK_BONUS_MAX, Math.max(0, streak) * STREAK_BONUS);
+    return WIN_TROPHIES + bonus;
+  }
+
+  return {
+    TIERS,
+    AVATARS,
+    EMOTES,
+    NAME_MAX,
+    WIN_TROPHIES,
+    LOSS_TROPHIES,
+    tier,
+    cleanName,
+    cleanAvatar,
+    reward
+  };
+});
+RANKS_JS
+
+cat > public/fx.js <<'FX_JS'
+(() => {
+  "use strict";
+
+  // One canvas, one requestAnimationFrame loop that exists only while
+  // particles are alive: zero idle repaints. Sparks and confetti share it.
+  const canvas = document.getElementById("confetti");
+  const ctx = canvas ? canvas.getContext("2d") : null;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const MAX_PARTICLES = 260;
+  const sparks = [];
+  const confetti = [];
+  let frame = 0;
+  let last = 0;
+  let width = 0;
+  let height = 0;
+  let ratio = 1;
+  let dirty = false;
+
+  function resize() {
+    if (!ctx) return;
+    // Budget phones: cap the backing store at 2x.
+    ratio = Math.min(window.devicePixelRatio || 1, 2);
+    width = innerWidth;
+    height = innerHeight;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+  }
+
+  window.addEventListener("resize", () => {
+    if (frame) resize();
+    else width = 0; // resize lazily on the next burst
+  }, { passive: true });
+
+  function ensureCanvas() {
+    if (!width || width !== innerWidth || height !== innerHeight) resize();
+  }
+
+  function startLoop() {
+    if (frame) return;
+    last = performance.now();
+    frame = requestAnimationFrame(tick);
+  }
+
+  function clear() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  function tick(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
+    clear();
+
+    // Sparks: short additive streaks.
+    if (sparks.length) {
+      ctx.globalCompositeOperation = "lighter";
+      ctx.lineCap = "round";
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const p = sparks[i];
+        p.life -= dt;
+        if (p.life <= 0) {
+          sparks[i] = sparks[sparks.length - 1];
+          sparks.pop();
+          continue;
+        }
+        p.vx *= 0.9;
+        p.vy = p.vy * 0.9 + 260 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        const k = p.life / p.max;
+        ctx.globalAlpha = k;
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = p.size * ratio * (0.5 + k * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(p.x * ratio, p.y * ratio);
+        ctx.lineTo((p.x - p.vx * 0.035) * ratio, (p.y - p.vy * 0.035) * ratio);
+        ctx.stroke();
+      }
+      ctx.globalCompositeOperation = "source-over";
+    }
+
+    // Confetti: tumbling paper strips.
+    for (let i = confetti.length - 1; i >= 0; i--) {
+      const p = confetti[i];
+      p.life -= dt;
+      if (p.life <= 0 || p.y > height + 40) {
+        confetti[i] = confetti[confetti.length - 1];
+        confetti.pop();
+        continue;
+      }
+      p.vx *= 0.985;
+      p.vy = p.vy * 0.985 + 900 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.a += p.spin * dt;
+      p.flip += 9 * dt;
+      const c = Math.cos(p.a) * ratio;
+      const s = Math.sin(p.a) * ratio;
+      const sy = Math.cos(p.flip);
+      ctx.globalAlpha = Math.min(1, p.life * 2.2);
+      ctx.setTransform(c, s, -s * sy, c * sy, p.x * ratio, p.y * ratio);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+
+    if (sparks.length || confetti.length) {
+      dirty = true;
+      frame = requestAnimationFrame(tick);
+    } else {
+      // Final clear, then the loop stops completely.
+      clear();
+      dirty = false;
+      frame = 0;
+    }
+  }
+
+  // Micro-spark burst at a viewport point (a tapped cell, a placed mark).
+  function spark(x, y, colors, count = 14) {
+    if (!ctx || reducedMotion) return;
+    ensureCanvas();
+    const room = MAX_PARTICLES - sparks.length - confetti.length;
+    const n = Math.min(count, Math.max(0, room));
+    for (let i = 0; i < n; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 220 + Math.random() * 420;
+      const life = 0.22 + Math.random() * 0.22;
+      sparks.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 60,
+        life, max: life,
+        size: 1.6 + Math.random() * 2.2,
+        color: colors[i % colors.length]
+      });
+    }
+    startLoop();
+  }
+
+  function sparkAt(element, colors, count) {
+    if (!element) return;
+    const box = element.getBoundingClientRect();
+    spark(box.left + box.width / 2, box.top + box.height / 2, colors, count);
+  }
+
+  function celebrate(element, colors) {
+    if (!ctx || reducedMotion) return;
+    ensureCanvas();
+    const box = element ? element.getBoundingClientRect() : { left: 0, top: 0, width: width, height: height };
+    const ox = box.left + box.width / 2;
+    const oy = box.top + box.height * 0.45;
+    const room = MAX_PARTICLES - sparks.length - confetti.length;
+    const n = Math.min(90, Math.max(0, room));
+    for (let i = 0; i < n; i++) {
+      const angle = -Math.PI / 2 + (Math.random() - 0.5) * 2.2;
+      const speed = 380 + Math.random() * 520;
+      confetti.push({
+        x: ox, y: oy,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        w: 6 + Math.random() * 6,
+        h: 3 + Math.random() * 4,
+        a: Math.random() * 6.28,
+        spin: (Math.random() - 0.5) * 14,
+        flip: Math.random() * 6.28,
+        life: 2.1 + Math.random() * 0.4,
+        color: colors[i % colors.length]
+      });
+    }
+    startLoop();
+  }
+
+  function stop() {
+    sparks.length = 0;
+    confetti.length = 0;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    if (ctx && dirty) clear();
+    dirty = false;
+  }
+
+  window.FX = { spark, sparkAt, celebrate, stop, isRunning: () => frame !== 0 };
+})();
+FX_JS
+
+cat > public/sound.js <<'SOUND_JS'
+(() => {
+  "use strict";
+
+  // Layered arcade SFX synthesised with Web Audio: no files to download.
+  // Every sound and every vibration goes through `enabled`, so Mute is absolute.
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+  };
+
+  let enabled = store.get("xo-sound") !== "off";
+  let audio = null;
+  let master = null;
+  let noise = null;
+
+  function unlock() {
+    if (!enabled) return;
+    try {
+      const Context = window.AudioContext || window.webkitAudioContext;
+      if (!Context) return;
+      if (!audio) {
+        audio = new Context({ latencyHint: "interactive" });
+        master = audio.createDynamicsCompressor();
+        master.threshold.value = -16;
+        master.knee.value = 10;
+        master.ratio.value = 5;
+        master.attack.value = 0.002;
+        master.release.value = 0.12;
+        const out = audio.createGain();
+        out.gain.value = 0.9;
+        master.connect(out);
+        out.connect(audio.destination);
+
+        // One short white-noise buffer, reused for every transient.
+        const length = Math.floor(audio.sampleRate * 0.25);
+        noise = audio.createBuffer(1, length, audio.sampleRate);
+        const data = noise.getChannelData(0);
+        for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+      }
+      if (audio.state === "suspended") audio.resume().catch(() => {});
+    } catch {}
+  }
+
+  function live() {
+    return enabled && audio && audio.state === "running";
+  }
+
+  function tone({ freq, to = null, type = "sine", at = 0, dur = 0.16, vol = 0.16, attack = 0.005, filter = null }) {
+    if (!live()) return;
+    try {
+      const t = audio.currentTime + at;
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      if (to) osc.frequency.exponentialRampToValueAtTime(to, t + dur * 0.8);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(vol, t + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      let node = osc;
+      if (filter) {
+        const lp = audio.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.frequency.value = filter;
+        osc.connect(lp);
+        node = lp;
+      }
+      node.connect(gain);
+      gain.connect(master);
+      osc.start(t);
+      osc.stop(t + dur + 0.03);
+    } catch {}
+  }
+
+  function hiss({ at = 0, dur = 0.05, vol = 0.08, freq = 3000, q = 0.8, type = "bandpass" }) {
+    if (!live() || !noise) return;
+    try {
+      const t = audio.currentTime + at;
+      const src = audio.createBufferSource();
+      src.buffer = noise;
+      const band = audio.createBiquadFilter();
+      band.type = type;
+      band.frequency.value = freq;
+      band.Q.value = q;
+      const gain = audio.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(band);
+      band.connect(gain);
+      gain.connect(master);
+      src.start(t);
+      src.stop(t + dur + 0.02);
+    } catch {}
+  }
+
+  const sfx = {
+    // Crisp tactile pop: noise click + a fast pitch-drop body.
+    tap() {
+      hiss({ dur: 0.025, vol: 0.09, freq: 4200, q: 1.2 });
+      tone({ freq: 420, to: 180, type: "sine", dur: 0.07, vol: 0.12, attack: 0.002 });
+    },
+    // X: bright glassy bell (fundamental + inharmonic partial + shimmer).
+    x() {
+      sfx.tap();
+      tone({ freq: 988, to: 1318, type: "triangle", dur: 0.16, vol: 0.12 });
+      tone({ freq: 2637, type: "sine", at: 0.01, dur: 0.12, vol: 0.035 });
+      tone({ freq: 3950, type: "sine", at: 0.02, dur: 0.07, vol: 0.015 });
+    },
+    // O: rounder, lower chime with a soft sub.
+    o() {
+      sfx.tap();
+      tone({ freq: 587, to: 784, type: "triangle", dur: 0.2, vol: 0.13 });
+      tone({ freq: 1175, type: "sine", at: 0.015, dur: 0.14, vol: 0.04 });
+      tone({ freq: 196, type: "sine", dur: 0.12, vol: 0.06, filter: 600 });
+    },
+    // Oldest Infinity mark disappearing: a soft reverse swish.
+    vanish() {
+      hiss({ dur: 0.18, vol: 0.05, freq: 1800, q: 0.6 });
+      tone({ freq: 660, to: 330, type: "sine", dur: 0.18, vol: 0.05 });
+    },
+    ui() {
+      tone({ freq: 740, type: "sine", dur: 0.06, vol: 0.06 });
+      hiss({ dur: 0.015, vol: 0.03, freq: 5000 });
+    },
+    // Final-5-seconds heartbeat: lub-dub thump, tighter and brighter at the end.
+    heartbeat(second) {
+      const urgent = second <= 2;
+      tone({ freq: 70, to: 48, type: "sine", dur: 0.14, vol: urgent ? 0.34 : 0.26, attack: 0.004, filter: 260 });
+      tone({ freq: 62, to: 44, type: "sine", at: 0.16, dur: 0.12, vol: urgent ? 0.24 : 0.17, attack: 0.004, filter: 240 });
+      tone({ freq: urgent ? 1320 : 1040, type: "square", dur: 0.035, vol: 0.022, attack: 0.002, filter: 4000 });
+    },
+    // Victory fanfare: rising arpeggio landing on a sustained major chord.
+    win() {
+      [523, 659, 784, 1047].forEach((f, i) => {
+        tone({ freq: f, type: "triangle", at: i * 0.075, dur: 0.22, vol: 0.11 });
+        tone({ freq: f * 2, type: "sine", at: i * 0.075 + 0.01, dur: 0.14, vol: 0.025 });
+      });
+      [523, 659, 784, 1047, 1319].forEach(f => {
+        tone({ freq: f, type: "sawtooth", at: 0.32, dur: 0.85, vol: 0.035, attack: 0.02, filter: 2600 });
+        tone({ freq: f, type: "triangle", at: 0.32, dur: 0.9, vol: 0.05, attack: 0.01 });
+      });
+      tone({ freq: 131, type: "sine", at: 0.32, dur: 0.8, vol: 0.12, filter: 400 });
+      hiss({ at: 0.32, dur: 0.4, vol: 0.05, freq: 7000, q: 0.5 });
+    },
+    // Speed win: whoosh riser into the fanfare chord.
+    speed() {
+      hiss({ dur: 0.32, vol: 0.06, freq: 2400, q: 0.4 });
+      tone({ freq: 300, to: 2200, type: "sawtooth", dur: 0.28, vol: 0.04, filter: 3000 });
+      [784, 1047, 1568].forEach((f, i) => tone({ freq: f, type: "triangle", at: 0.22 + i * 0.07, dur: 0.5, vol: 0.1 }));
+    },
+    // Soft defeat: low descending minor tones through a dark filter.
+    lose() {
+      [392, 311, 262].forEach((f, i) =>
+        tone({ freq: f, to: f * 0.94, type: "triangle", at: i * 0.16, dur: 0.34, vol: 0.09, filter: 1400 }));
+      tone({ freq: 98, type: "sine", at: 0.32, dur: 0.6, vol: 0.08, filter: 300 });
+    },
+    emote() {
+      tone({ freq: 880, to: 1760, type: "sine", dur: 0.12, vol: 0.06 });
+    },
+    whoosh() {
+      hiss({ dur: 0.35, vol: 0.07, freq: 1200, q: 0.5 });
+      tone({ freq: 90, to: 60, type: "sine", at: 0.3, dur: 0.3, vol: 0.25, filter: 300 });
+      hiss({ at: 0.3, dur: 0.12, vol: 0.12, freq: 900, q: 0.7 });
+    }
+  };
+
+  // Safe haptics: feature-checked, swallowed errors, off when muted.
+  function haptic(pattern) {
+    if (!enabled) return;
+    try {
+      if (typeof navigator.vibrate === "function") navigator.vibrate(pattern);
+    } catch {}
+  }
+
+  const HAPTIC = {
+    tap: 10,
+    warn: [30, 60, 30],
+    tick: 6,
+    win: [20, 50, 20, 50, 60],
+    lose: [70, 50, 70],
+    emote: 8
+  };
+
+  function setEnabled(value) {
+    enabled = Boolean(value);
+    store.set("xo-sound", enabled ? "on" : "off");
+    if (enabled) unlock();
+    else {
+      try { navigator.vibrate?.(0); } catch {}
+    }
+  }
+
+  window.Sound = {
+    unlock,
+    sfx,
+    haptic,
+    HAPTIC,
+    setEnabled,
+    get enabled() { return enabled; }
+  };
+})();
+SOUND_JS
+
+cat > public/sw.js <<'SW_JS'
+/* XO Arena Pro service worker.
+   - The page is network-first, so a deploy shows up on the next load.
+   - Assets are requested with ?v=<content hash>; those URLs never change
+     content, so they are served cache-first.
+   - Live endpoints are never touched: the browser handles them directly. */
+"use strict";
+
+const BUILD = "__BUILD__";
+const CACHE = "xo-arena-" + BUILD;
+const PRECACHE = "__PRECACHE__";
+const BYPASS = ["/socket.io", "/health", "/stats", "/leaderboard"];
+
+self.addEventListener("install", event => {
+  event.waitUntil(
+    caches.open(CACHE)
+      .then(cache => cache.addAll(Array.isArray(PRECACHE) ? PRECACHE : ["/"]))
+      .catch(() => {})
+      .then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener("activate", event => {
+  event.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(key => key.startsWith("xo-arena-") && key !== CACHE).map(key => caches.delete(key))))
+      .then(() => self.clients.claim())
+  );
+});
+
+function bypassed(url) {
+  return BYPASS.some(path => url.pathname === path || url.pathname.startsWith(path + "/"));
+}
+
+self.addEventListener("fetch", event => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || bypassed(url)) return;
+
+  // Page: always try the network first so updates land immediately.
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request)
+        .then(response => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE).then(cache => cache.put("/", copy)).catch(() => {});
+          }
+          return response;
+        })
+        .catch(() => caches.match("/").then(cached => cached || Response.error()))
+    );
+    return;
+  }
+
+  // Content-hashed assets: cache-first, they are immutable.
+  if (url.searchParams.has("v")) {
+    event.respondWith(
+      caches.match(request).then(cached => cached || fetch(request).then(response => {
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE).then(cache => cache.put(request, copy)).catch(() => {});
+        }
+        return response;
+      }))
+    );
+  }
+  // Everything else (icons, manifest, sw.js itself) goes to the network.
+});
+SW_JS
+
 cat > public/manifest.webmanifest <<'MANIFEST'
 {
+  "id": "/",
   "name": "XO Arena Pro",
   "short_name": "XO Arena",
-  "description": "Tic tac toe on a 15-second clock.",
+  "description": "Arcade tic tac toe: 15-second Speed Clash, Infinity Mode, online ranks and emotes.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#0e0a24",
   "theme_color": "#0e0a24",
+  "categories": [
+    "games"
+  ],
   "icons": [
-    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
   ]
 }
 MANIFEST
@@ -4564,12 +6547,17 @@ cat > tests.js <<'TESTS'
 "use strict";
 
 const test = require("node:test");
+const { after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const { io: connect } = require("socket.io-client");
 
 const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
+const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
 const { server, io } = require("./server.js");
 
@@ -4737,6 +6725,212 @@ test("Database prevents duplicate match records", () => {
   assert.equal(Database.health(), true);
 });
 
+
+// ------------------------------------------------------------
+// Infinity Mode
+// ------------------------------------------------------------
+
+test("Infinity: oldest mark vanishes when the 4th lands", () => {
+  const game = XO.createGame({ infinity: true });
+  // X: 0, 1, 5 ; O: 3, 4, 8  (no lines yet)
+  for (const index of [0, 3, 1, 4, 5, 8]) {
+    assert.equal(XO.move(game, game.turn, index), true);
+  }
+  assert.deepEqual(game.queue.X, [0, 1, 5]);
+  assert.equal(XO.fading(game), 0, "X's oldest mark warns before the 4th");
+  assert.equal(XO.fading(game, "O"), 3);
+
+  assert.equal(XO.move(game, "X", 6), true);
+  assert.equal(game.board[0], "", "oldest X removed");
+  assert.equal(game.board[6], "X");
+  assert.deepEqual(game.queue.X, [1, 5, 6]);
+  assert.equal(game.board.filter(v => v === "X").length, 3);
+  assert.equal(game.result, null);
+});
+
+test("Infinity: cannot place on your own fading mark, and wins still count", () => {
+  const game = XO.createGame({ infinity: true });
+  for (const index of [0, 3, 1, 4, 8, 7]) XO.move(game, game.turn, index);
+  assert.equal(XO.fading(game), 0);
+  assert.equal(XO.move(game, "X", 0), false, "fading cell is still occupied");
+
+  // X places at 2: 0 vanishes, X holds 1, 8, 2 — no line. O completes 3-4-5.
+  assert.equal(XO.move(game, "X", 2), true);
+  assert.equal(game.board[0], "");
+  assert.equal(XO.move(game, "O", 5), true);
+  assert.equal(game.board[3], "", "O's oldest (3) vanished before the line was checked");
+  assert.equal(game.result, null);
+
+  const win = XO.createGame({ infinity: true });
+  for (const index of [0, 3, 1, 4, 2]) XO.move(win, win.turn, index);
+  assert.equal(win.result.winner, "X");
+  assert.equal(XO.fading(win), -1, "no fading warning after the game ends");
+});
+
+test("Infinity: a long game never ends in a draw and nextRound resets queues", () => {
+  const game = XO.createGame({ infinity: true });
+  Speed.start(game, 0);
+  let now = 0;
+  // Cycle through cells avoiding lines for many turns.
+  const cycle = [0, 1, 2, 4, 3, 5, 7, 6, 8];
+  let moves = 0;
+  for (let i = 0; moves < 40 && !game.result; i++) {
+    const index = cycle[i % cycle.length];
+    if (game.board[index]) continue;
+    now += 500;
+    if (Speed.move(XO, game, game.turn, index, now).accepted) moves++;
+  }
+  assert.ok(!game.result || game.result.reason !== "speed", "infinity never falls to a speed draw");
+  assert.ok(game.board.filter(Boolean).length <= 6);
+
+  XO.nextRound(game, true);
+  assert.deepEqual(game.queue, { X: [], O: [] });
+  assert.equal(game.infinity, true);
+});
+
+test("Infinity AI wins, blocks, and never mutates input", () => {
+  // O holds 0 and 4; 8 completes the diagonal (O has only two marks, nothing vanishes).
+  const board = ["O", "X", "", "X", "O", "", "", "X", ""];
+  const queues = { X: [1, 3, 7], O: [0, 4] };
+  const before = [...board];
+  assert.equal(XO.computerMove(board, "hard", { queues }), 8);
+  assert.equal(XO.computerMove(board, "medium", { queues }), 8);
+  assert.deepEqual(board, before);
+  assert.deepEqual(queues, { X: [1, 3, 7], O: [0, 4] });
+
+  // O holds 3, 4, 8 with 3 oldest: 5 would complete 3-4-5 only if 3 stayed,
+  // so the AI must see that 0 (diagonal 0-4-8) is the real winning cell.
+  const vanishing = ["", "X", "", "O", "O", "", "X", "X", "O"];
+  assert.equal(XO.computerMove(vanishing, "hard", { queues: { X: [1, 6, 7], O: [3, 4, 8] } }), 0);
+
+  const block = ["X", "X", "", "", "O", "", "", "", ""];
+  assert.equal(XO.computerMove(block, "hard", { queues: { X: [0, 1], O: [4] } }), 2);
+
+  const easy = XO.computerMove(board, "easy", { queues });
+  assert.ok(XO.available(board).includes(easy));
+});
+
+test("Speed: moves are rejected during the intro grace", () => {
+  const game = XO.createGame();
+  Speed.start(game, 1000, 1300);
+  assert.equal(Speed.pending(game, 1500), 800);
+  assert.equal(Speed.remaining(game, 1500), Speed.LIMIT);
+  assert.deepEqual(Speed.move(XO, game, "X", 0, 2000), { accepted: false, changed: false });
+  assert.equal(Speed.move(XO, game, "X", 0, 2400).accepted, true);
+  assert.equal(game.speed.X[0], 100);
+});
+
+// ------------------------------------------------------------
+// Ranks & profiles
+// ------------------------------------------------------------
+
+test("Rank tiers, rewards and name cleaning", () => {
+  assert.equal(Ranks.tier(0).id, "bronze");
+  assert.equal(Ranks.tier(99).id, "bronze");
+  assert.equal(Ranks.tier(100).id, "silver");
+  assert.equal(Ranks.tier(300).id, "gold");
+  assert.equal(Ranks.tier(600).id, "diamond");
+  assert.equal(Ranks.tier(1000).name, "Neon Master");
+  assert.equal(Ranks.tier(5000).next, null);
+
+  assert.equal(Ranks.reward(true, 0), 30);
+  assert.equal(Ranks.reward(true, 2), 40);
+  assert.equal(Ranks.reward(true, 99), 50);
+  assert.equal(Ranks.reward(false, 5), -12);
+
+  assert.equal(Ranks.cleanName("  <b>Neo</b>\u0000  \n Ace "), "bNeo/b Ace");
+  assert.equal(Array.from(Ranks.cleanName("x".repeat(40))).length, Ranks.NAME_MAX);
+  assert.equal(Ranks.cleanAvatar(7), 7);
+  assert.equal(Ranks.cleanAvatar(8), 0);
+  assert.equal(Ranks.cleanAvatar("2; drop"), 0);
+});
+
+function finishedGame(winner) {
+  const game = XO.createGame();
+  Speed.start(game, 0);
+  let now = 0;
+  const seq = winner === "X" ? [0, 3, 1, 4, 2] : [0, 3, 1, 4, 8, 5];
+  for (const index of seq) {
+    now += 900;
+    Speed.move(XO, game, game.turn, index, now);
+  }
+  return game;
+}
+
+test("Database records trophies once per match and ranks the leaderboard", () => {
+  const alice = { id: "a".repeat(64), name: "Alice", avatar: 1 };
+  const bob = { id: "b".repeat(64), name: "Bob", avatar: 2 };
+
+  const first = Database.record("rank-test-1", finishedGame("X"), { X: alice, O: bob });
+  assert.equal(first.changes, 1);
+  assert.equal(first.rewards.X.delta, 30);
+  assert.equal(first.rewards.O.delta, 0, "trophies never go below zero");
+
+  const replay = Database.record("rank-test-1", finishedGame("X"), { X: alice, O: bob });
+  assert.equal(replay.changes, 0);
+  assert.deepEqual(replay.rewards, {}, "duplicate match never double-counts");
+
+  const second = Database.record("rank-test-2", finishedGame("X"), { X: alice, O: bob });
+  assert.equal(second.rewards.X.delta, 35, "win streak bonus");
+  assert.equal(second.rewards.X.player.streak, 2);
+
+  const third = Database.record("rank-test-3", finishedGame("O"), { X: alice, O: bob });
+  assert.equal(third.rewards.X.delta, -12);
+  assert.equal(third.rewards.X.player.streak, 0);
+  assert.equal(third.rewards.X.player.bestStreak, 2);
+
+  const self = Database.record("rank-test-4", finishedGame("X"), { X: alice, O: alice });
+  assert.deepEqual(self.rewards, {}, "playing yourself is unrated");
+
+  const board = Database.leaderboard(25);
+  assert.equal(board[0].name, "Alice");
+  assert.equal(board[0].trophies, 53);
+  assert.equal(board[0].wins, 2);
+  assert.equal(board[0].tier, "bronze");
+  assert.ok(board[0].avgMs > 0);
+  assert.equal(board[0].rank, 1);
+  assert.equal(board[1].name, "Bob");
+  assert.ok(!("id" in board[0]), "player ids are never exposed");
+
+  Database.touchPlayer(alice.id, "Alicia", 3);
+  assert.equal(Database.getPlayer(alice.id).name, "Alicia");
+  assert.equal(Database.getPlayer("c".repeat(64)), null);
+});
+
+test("Database migrates a legacy arena.db without losing matches", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xo-legacy-"));
+  const file = path.join(dir, "arena.db");
+  const script = `
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(${JSON.stringify(file)});
+    db.exec(\`CREATE TABLE matches (
+      id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, round_number INTEGER NOT NULL,
+      winner TEXT NOT NULL CHECK (winner IN ('X','O')),
+      reason TEXT NOT NULL CHECK (reason IN ('classic','speed','timeout')),
+      x_average REAL, o_average REAL, x_moves INTEGER NOT NULL, o_moves INTEGER NOT NULL,
+      board_json TEXT NOT NULL, history_json TEXT NOT NULL)\`);
+    db.prepare("INSERT INTO matches VALUES ('old',1,1,'X','classic',1,1,3,2,'[]','[]')").run();
+    db.close();
+  `;
+  execFileSync(process.execPath, ["-e", script]);
+
+  const check = `
+    const Database = require(${JSON.stringify(path.join(__dirname, "database.js"))});
+    const before = Database.stats().matches;
+    Database.record("new", ${JSON.stringify(finishedGame("X"))}, {
+      X: { id: "${"d".repeat(64)}", name: "Dee", avatar: 0 },
+      O: { id: "${"e".repeat(64)}", name: "Eve", avatar: 0 }
+    });
+    process.stdout.write(JSON.stringify({ before, after: Database.stats().matches, top: Database.leaderboard()[0].name }));
+    Database.close();
+  `;
+  const out = JSON.parse(execFileSync(process.execPath, ["-e", check], {
+    env: { ...process.env, DB_PATH: file }
+  }).toString());
+  assert.deepEqual(out, { before: 1, after: 2, top: "Dee" });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("Required frontend assets exist", () => {
   for (const asset of [
     "public/index.html",
@@ -4744,24 +6938,47 @@ test("Required frontend assets exist", () => {
     "public/style.css",
     "public/engine.js",
     "public/speed.js",
+    "public/ranks.js",
+    "public/fx.js",
+    "public/sound.js",
     "public/speed-ui.js",
+    "public/sw.js",
     "node_modules/lottie-web/build/player/lottie_light.min.js"
   ]) {
     assert.ok(fs.existsSync(asset), "Missing asset: " + asset);
   }
 });
 
-function waitFor(socket, event) {
+// ------------------------------------------------------------
+// Integration: real server + Socket.IO clients
+// ------------------------------------------------------------
+
+let address = null;
+async function start() {
+  if (!address) {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    address = "http://127.0.0.1:" + server.address().port;
+  }
+  return address;
+}
+
+after(async () => {
+  if (address) await new Promise(resolve => io.close(resolve));
+});
+
+function waitFor(socket, event, predicate = () => true) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       socket.off(event, handler);
       reject(new Error("Timeout: " + event));
     }, 4000);
     function handler(data) {
+      if (!predicate(data)) return;
       clearTimeout(timer);
+      socket.off(event, handler);
       resolve(data);
     }
-    socket.once(event, handler);
+    socket.on(event, handler);
   });
 }
 
@@ -4774,23 +6991,31 @@ function sendMove(socket, code, round, index) {
   });
 }
 
-test("Two online players can complete a match and rematch", async t => {
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const address = "http://127.0.0.1:" + server.address().port;
-
-  const a = connect(address, { autoConnect: false, reconnection: false });
-  const b = connect(address, { autoConnect: false, reconnection: false });
-
-  t.after(async () => {
-    a.disconnect();
-    b.disconnect();
-    await new Promise(resolve => io.close(resolve));
+function sendEmote(socket, index) {
+  return new Promise((resolve, reject) => {
+    socket.timeout(3000).emit("emote", index, (error, response) => {
+      if (error) reject(error);
+      else resolve(response.ok);
+    });
   });
+}
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function pair(t) {
+  const base = await start();
+  const a = connect(base, { autoConnect: false, reconnection: false });
+  const b = connect(base, { autoConnect: false, reconnection: false });
+  t.after(() => { a.disconnect(); b.disconnect(); });
   const connections = Promise.all([waitFor(a, "connect"), waitFor(b, "connect")]);
   a.connect();
   b.connect();
   await connections;
+  return [a, b];
+}
+
+test("Two online players can complete a match and rematch", async t => {
+  const [a, b] = await pair(t);
 
   const assignedA = waitFor(a, "assigned");
   a.emit("create");
@@ -4798,10 +7023,17 @@ test("Two online players can complete a match and rematch", async t => {
   assert.equal(host.symbol, "X");
   assert.match(host.code, /^[A-F0-9]{8}$/);
 
+  // Older clients join with a bare code string.
   const assignedB = waitFor(b, "assigned");
+  const readyState = waitFor(a, "state", s => s.ready);
   b.emit("join", host.code);
   const friend = await assignedB;
   assert.equal(friend.symbol, "O");
+  const ready = await readyState;
+  assert.ok(ready.graceMs > 0, "VS intro grace is announced");
+
+  assert.equal(await sendMove(a, host.code, 1, 0), false, "no moves during the intro");
+  await sleep(ready.graceMs + 60);
 
   assert.equal(await sendMove(b, host.code, 1, 0), false);
   assert.equal(await sendMove(a, host.code, 1, 0), true);
@@ -4832,9 +7064,144 @@ test("Two online players can complete a match and rematch", async t => {
   b.emit("leave");
   assert.equal((await closed).code, host.code);
 
-  assert.equal((await fetch(address + "/health")).status, 200);
-  assert.equal((await fetch(address + "/stats")).status, 200);
-  assert.equal((await fetch(address + "/lottie.js")).status, 200);
+  const base = await start();
+  assert.equal((await fetch(base + "/health")).status, 200);
+  assert.equal((await fetch(base + "/stats")).status, 200);
+  assert.equal((await fetch(base + "/lottie.js")).status, 200);
+});
+
+test("Profiles, Infinity rooms, trophies and /leaderboard work online", async t => {
+  const [a, b] = await pair(t);
+  const tokenA = "1".repeat(48);
+  const tokenB = "2".repeat(48);
+
+  // Quick play pairs only players who picked the same mode.
+  const assignedA = waitFor(a, "assigned");
+  a.emit("quick", { infinity: true, profile: { token: tokenA, name: "Nova", avatar: 4 } });
+  const host = await assignedA;
+  assert.equal(host.infinity, true);
+
+  const assignedB = waitFor(b, "assigned");
+  const readyState = waitFor(b, "state", s => s.ready);
+  b.emit("quick", { infinity: true, profile: { token: tokenB, name: "<Rex>", avatar: 99 } });
+  assert.equal((await assignedB).code, host.code);
+  const ready = await readyState;
+  assert.equal(ready.infinity, true);
+  assert.equal(ready.game.infinity, true);
+  assert.deepEqual(
+    [ready.players.X.name, ready.players.X.avatar, ready.players.O.name, ready.players.O.avatar],
+    ["Nova", 4, "Rex", 0]
+  );
+  assert.equal(ready.players.X.tier, "bronze");
+  await sleep(ready.graceMs + 60);
+
+  // X: 0, 1, 6 ; O: 3, 4, 8 ; then X places 7 and its oldest mark (0) vanishes.
+  for (const [player, index] of [[a, 0], [b, 3], [a, 1], [b, 4], [a, 6], [b, 8]]) {
+    assert.equal(await sendMove(player, host.code, 1, index), true);
+  }
+  const vanish = waitFor(a, "state", s => s.game.board[0] === "");
+  assert.equal(await sendMove(a, host.code, 1, 7), true);
+  const afterVanish = await vanish;
+  assert.deepEqual(afterVanish.game.queue.X, [1, 6, 7]);
+  assert.equal(afterVanish.game.board.filter(v => v === "X").length, 3);
+
+  // O plays the cell X just vacated; O's oldest mark (3) vanishes and 0-4-8 wins.
+  const rewardA = waitFor(a, "reward");
+  const rewardB = waitFor(b, "reward");
+  const won = waitFor(a, "state", s => Boolean(s.game.result));
+  assert.equal(await sendMove(b, host.code, 1, 0), true);
+  const final = await won;
+  assert.equal(final.game.result.winner, "O");
+  assert.deepEqual(final.game.result.line, [0, 4, 8]);
+  assert.equal(final.game.board[3], "");
+  const [ra, rb] = await Promise.all([rewardA, rewardB]);
+  assert.equal(rb.won, true);
+  assert.equal(rb.delta, 30);
+  assert.equal(ra.won, false);
+  assert.equal(rb.profile.name, "Rex");
+
+  const base = await start();
+  const response = await fetch(base + "/leaderboard");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const data = await response.json();
+  assert.ok(Array.isArray(data.players));
+  assert.ok(data.players.length <= 25);
+  assert.ok(data.players.some(p => p.name === "Rex" && p.wins >= 1));
+  assert.ok(data.players.every(p => !("id" in p)));
+
+  // hello returns the stored profile for Home.
+  const profile = waitFor(b, "profile");
+  b.emit("hello", { token: tokenB, name: "Rex", avatar: 5 });
+  const stored = await profile;
+  assert.equal(stored.avatar, 5);
+  assert.ok(stored.trophies >= 30);
+});
+
+test("Quick emotes relay to the rival and are rate limited", async t => {
+  const [a, b] = await pair(t);
+  const assignedA = waitFor(a, "assigned");
+  a.emit("create", { profile: { name: "A" } });
+  const host = await assignedA;
+
+  assert.equal(await sendEmote(a, 0), false, "no emotes before a rival joins");
+
+  const joined = waitFor(b, "assigned");
+  b.emit("join", { code: host.code, profile: { name: "B" } });
+  await joined;
+
+  const received = [];
+  b.on("emote", data => received.push(data));
+
+  assert.equal(await sendEmote(a, 0), true);
+  assert.equal(await sendEmote(a, 1), false, "too soon after the last emote");
+  assert.equal(await sendEmote(a, 9), false, "unknown emote");
+  assert.equal(await sendEmote(a, "🔥"), false, "only indexes are accepted");
+  await sleep(850);
+  assert.equal(await sendEmote(a, 4), true);
+  await sleep(100);
+
+  assert.deepEqual(received, [{ symbol: "X", index: 0 }, { symbol: "X", index: 4 }]);
+});
+
+test("Assets are cache-busted, versioned and served with the right headers", async () => {
+  const base = await start();
+  const page = await fetch(base + "/");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-cache");
+  const html = await page.text();
+
+  const css = html.match(/href="\/style\.css\?v=([a-f0-9]{12})"/);
+  assert.ok(css, "style.css is versioned in index.html");
+  for (const name of ["engine", "speed", "ranks", "fx", "sound", "speed-ui", "game"]) {
+    assert.match(html, new RegExp('src="/' + name + '\\.js\\?v=[a-f0-9]{12}"'), name + ".js is versioned");
+  }
+  assert.ok(!html.includes("__BUILD__"));
+
+  const versioned = await fetch(base + "/style.css?v=" + css[1]);
+  assert.equal(versioned.status, 200);
+  assert.match(versioned.headers.get("cache-control"), /immutable/);
+
+  const plain = await fetch(base + "/style.css");
+  assert.equal(plain.status, 200);
+  assert.equal(plain.headers.get("cache-control"), "no-cache");
+
+  const stale = await fetch(base + "/style.css?v=000000000000");
+  assert.equal(stale.headers.get("cache-control"), "no-cache", "an old hash is never cached forever");
+
+  const etag = plain.headers.get("etag");
+  assert.equal((await fetch(base + "/style.css", { headers: { "If-None-Match": etag } })).status, 304);
+
+  const sw = await fetch(base + "/sw.js");
+  assert.equal(sw.status, 200);
+  assert.equal(sw.headers.get("cache-control"), "no-cache");
+  const worker = await sw.text();
+  assert.ok(!worker.includes("__BUILD__") && !worker.includes("__PRECACHE__"));
+  assert.ok(worker.includes("/style.css?v=" + css[1]));
+  for (const path of ["/socket.io", "/health", "/stats", "/leaderboard"]) {
+    assert.ok(worker.includes('"' + path + '"'), "service worker bypasses " + path);
+  }
+  assert.equal((await fetch(base + "/nope.js")).status, 404);
 });
 TESTS
 
@@ -4861,6 +7228,10 @@ RUN node --check server.js \
     && node --check backup.js \
     && node --check public/engine.js \
     && node --check public/speed.js \
+    && node --check public/ranks.js \
+    && node --check public/fx.js \
+    && node --check public/sound.js \
+    && node --check public/sw.js \
     && node --check public/speed-ui.js \
     && node --check public/game.js \
     && node --check tests.js
@@ -5071,6 +7442,7 @@ echo "ZIP     : $ZIP_FILE"
 echo "Game    : http://$BIND_ADDRESS:$PORT"
 echo "Stats   : http://$BIND_ADDRESS:$PORT/stats"
 echo "Health  : http://$BIND_ADDRESS:$PORT/health"
+echo "Ranks   : http://$BIND_ADDRESS:$PORT/leaderboard"
 echo "=============================================="
 docker compose ps
 success "XO Arena Pro deployment complete!"

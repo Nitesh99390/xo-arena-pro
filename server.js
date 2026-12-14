@@ -10,11 +10,17 @@ const { Server } = require("socket.io");
 
 const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
+const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
 
 const PUBLIC = path.join(__dirname, "public");
 const MAX_ROOMS = 500;
 const ROOM_TIMEOUT = 30 * 60 * 1000;
+// The VS intro plays for ~1.2s; the first turn clock waits for it.
+const INTRO_MS = 1300;
+const EMOTE_GAP_MS = 800;
+const EMOTE_BURST = 5;
+const EMOTE_WINDOW_MS = 10000;
 
 const clock = () => performance.now();
 
@@ -24,6 +30,8 @@ const waiting = new Set();
 let storageHealthy = true;
 let statsCache = null;
 let statsUpdated = 0;
+let boardCache = null;
+let boardUpdated = 0;
 
 const files = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -31,20 +39,123 @@ const files = new Map([
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/engine.js", ["engine.js", "text/javascript; charset=utf-8"]],
   ["/speed.js", ["speed.js", "text/javascript; charset=utf-8"]],
+  ["/ranks.js", ["ranks.js", "text/javascript; charset=utf-8"]],
+  ["/fx.js", ["fx.js", "text/javascript; charset=utf-8"]],
+  ["/sound.js", ["sound.js", "text/javascript; charset=utf-8"]],
   ["/speed-ui.js", ["speed-ui.js", "text/javascript; charset=utf-8"]],
   ["/game.js", ["game.js", "text/javascript; charset=utf-8"]],
+  ["/sw.js", ["sw.js", "text/javascript; charset=utf-8"]],
   ["/manifest.webmanifest", ["manifest.webmanifest", "application/manifest+json; charset=utf-8"]],
   ["/icon.svg", ["icon.svg", "image/svg+xml"]],
   ["/icon-192.png", ["icon-192.png", "image/png"]],
   ["/icon-512.png", ["icon-512.png", "image/png"]]
 ]);
 
+// ------------------------------------------------------------
+// Static assets: loaded once, content-hashed, cache-busted.
+// index.html references every asset as /file?v=<hash>, so a new deploy
+// always changes the URL and phones can never mix old CSS with new JS.
+// ------------------------------------------------------------
+const NO_STORE = new Set(["/socket.io", "/health", "/stats", "/leaderboard"]);
+const assets = new Map();
+let BUILD = "dev";
+
+function hash(content) {
+  return crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
+}
+
+function loadAssets() {
+  assets.clear();
+  const versions = new Map();
+  for (const [route, [name, type]] of files) {
+    if (route === "/" || route === "/index.html" || route === "/sw.js") continue;
+    const content = fs.readFileSync(path.join(PUBLIC, name));
+    const version = hash(content);
+    versions.set(route, version);
+    assets.set(route, { content, type, version, etag: '"' + version + '"' });
+  }
+
+  BUILD = hash([...versions.entries()].map(e => e.join("=")).join("&"));
+
+  const html = fs.readFileSync(path.join(PUBLIC, "index.html"), "utf8")
+    .replace(/(\b(?:href|src)=")(\/[a-z0-9.-]+\.(?:css|js|svg|png|webmanifest))(")/gi, (all, start, route, end) =>
+      versions.has(route) ? start + route + "?v=" + versions.get(route) + end : all)
+    .replace(/__BUILD__/g, BUILD);
+  const page = Buffer.from(html);
+  const pageEntry = { content: page, type: files.get("/")[1], version: BUILD, etag: '"' + hash(page) + '"' };
+  assets.set("/", pageEntry);
+  assets.set("/index.html", pageEntry);
+
+  // The service worker gets the build id and the exact versioned URLs to precache.
+  const precache = ["/", ...[...versions.entries()]
+    .filter(([route]) => !/\.png$/.test(route))
+    .map(([route, version]) => route + "?v=" + version)];
+  const worker = Buffer.from(
+    fs.readFileSync(path.join(PUBLIC, "sw.js"), "utf8")
+      .replace("__BUILD__", BUILD)
+      .replace('"__PRECACHE__"', JSON.stringify(precache))
+  );
+  assets.set("/sw.js", { content: worker, type: files.get("/sw.js")[1], version: BUILD, etag: '"' + hash(worker) + '"' });
+}
+
+loadAssets();
+
+// ------------------------------------------------------------
+// Player profiles
+// ------------------------------------------------------------
+// The client keeps a random secret token; only its hash is stored, so nobody
+// can claim another player's trophies from what the server ever reveals.
+function readProfile(value) {
+  if (!value || typeof value !== "object") return null;
+  const name = Ranks.cleanName(value.name) || "Player";
+  const avatar = Ranks.cleanAvatar(value.avatar);
+  const token = typeof value.token === "string" && /^[a-f0-9]{32,64}$/i.test(value.token)
+    ? value.token.toLowerCase()
+    : null;
+  return {
+    id: token ? crypto.createHash("sha256").update("xo-player:" + token).digest("hex") : null,
+    name,
+    avatar
+  };
+}
+
+function setProfile(socket, value) {
+  const profile = readProfile(value);
+  if (!profile) return socket.data.profile;
+  socket.data.profile = profile;
+  if (profile.id) {
+    try {
+      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar);
+      socket.data.trophies = stored ? stored.trophies : 0;
+      socket.emit("profile", stored || null);
+    } catch {}
+  }
+  return profile;
+}
+
+function seat(socket) {
+  const profile = socket.data.profile;
+  return {
+    name: profile?.name || "Player",
+    avatar: profile?.avatar ?? 0,
+    trophies: socket.data.trophies || 0,
+    tier: Ranks.tier(socket.data.trophies || 0).id
+  };
+}
+
 function commitResult(room, game) {
+  let rewards = null;
   if (game.result) {
     try {
-      Database.save(room.sessionId + ":" + game.round, game);
+      const players = {};
+      for (const symbol of ["X", "O"]) {
+        const profile = room.profiles[symbol];
+        players[symbol] = profile?.id ? profile : null;
+      }
+      rewards = Database.record(room.sessionId + ":" + game.round, game, players).rewards;
       storageHealthy = true;
       statsCache = null;
+      boardCache = null;
     } catch (error) {
       storageHealthy = false;
       console.error("Unable to store match:", error.message);
@@ -53,6 +164,19 @@ function commitResult(room, game) {
     }
   }
   room.game = game;
+
+  if (rewards) {
+    for (const symbol of ["X", "O"]) {
+      const reward = rewards[symbol];
+      if (!reward) continue;
+      room.seats[symbol].trophies = reward.player.trophies;
+      room.seats[symbol].tier = reward.player.tier;
+      const player = io.sockets.sockets.get(room.players[symbol]);
+      if (!player) continue;
+      player.data.trophies = reward.player.trophies;
+      player.emit("reward", { round: game.round, delta: reward.delta, won: reward.won, profile: reward.player });
+    }
+  }
   return true;
 }
 
@@ -90,6 +214,23 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ status: healthy ? "online" : "degraded" }));
   }
 
+  if (pathname === "/leaderboard") {
+    try {
+      if (!boardCache || Date.now() - boardUpdated > 10000) {
+        boardCache = Database.leaderboard(25);
+        boardUpdated = Date.now();
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      });
+      return res.end(JSON.stringify({ players: boardCache, updated: boardUpdated }));
+    } catch {
+      res.writeHead(503, { "Cache-Control": "no-store" });
+      return res.end("Leaderboard unavailable");
+    }
+  }
+
   if (pathname === "/stats") {
     try {
       if (!statsCache || Date.now() - statsUpdated > 30000) {
@@ -110,37 +251,48 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  let file;
-  let type;
-
   if (pathname === "/lottie.js") {
-    file = path.join(
+    const file = path.join(
       __dirname,
       "node_modules/lottie-web/build/player/lottie_light.min.js"
     );
-    type = "text/javascript; charset=utf-8";
-  } else {
-    const entry = files.get(pathname);
-    if (!entry) {
-      res.writeHead(404);
-      return res.end("Not found");
-    }
-    file = path.join(PUBLIC, entry[0]);
-    type = entry[1];
+    return fs.readFile(file, (error, content) => {
+      if (error) {
+        console.error("Unable to serve:", pathname);
+        res.writeHead(500);
+        return res.end("File unavailable");
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Cache-Control": "no-cache"
+      });
+      res.end(req.method === "HEAD" ? undefined : content);
+    });
   }
 
-  fs.readFile(file, (error, content) => {
-    if (error) {
-      console.error("Unable to serve:", pathname);
-      res.writeHead(500);
-      return res.end("File unavailable");
-    }
-    res.writeHead(200, {
-      "Content-Type": type,
-      "Cache-Control": "no-cache"
-    });
-    res.end(req.method === "HEAD" ? undefined : content);
-  });
+  const asset = assets.get(pathname);
+  if (!asset) {
+    res.writeHead(404);
+    return res.end("Not found");
+  }
+
+  // A URL carrying the current content hash can be cached forever; anything
+  // else (the page, the service worker, an old ?v=) must revalidate.
+  const search = new URL(req.url, "http://localhost").searchParams;
+  const immutable = search.get("v") === asset.version && pathname !== "/" && pathname !== "/index.html" && pathname !== "/sw.js";
+  const headers = {
+    "Content-Type": asset.type,
+    "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
+    "ETag": asset.etag
+  };
+  if (pathname === "/sw.js") headers["Service-Worker-Allowed"] = "/";
+
+  if (req.headers["if-none-match"] === asset.etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : asset.content);
 });
 
 // ------------------------------------------------------------
@@ -167,15 +319,18 @@ function generateCode() {
 }
 
 function snapshot(room) {
+  const now = clock();
+  const active = Boolean(room.game.speed?.active);
   return {
     code: room.code,
     game: room.game,
-    remainingMs: room.game.speed?.active
-      ? Speed.remaining(room.game, clock())
-      : 0,
+    remainingMs: active ? Speed.remaining(room.game, now) : 0,
+    graceMs: active ? Math.round(Speed.pending(room.game, now)) : 0,
     ready: Boolean(room.players.O),
     rematch: [...room.rematch],
-    quick: room.quick
+    quick: room.quick,
+    infinity: Boolean(room.game.infinity),
+    players: room.seats
   };
 }
 
@@ -187,15 +342,18 @@ function assign(socket, room, symbol) {
   socket.data.code = room.code;
   socket.data.symbol = symbol;
   room.players[symbol] = socket.id;
+  room.profiles[symbol] = socket.data.profile || null;
+  room.seats[symbol] = seat(socket);
   socket.join(room.code);
   socket.emit("assigned", {
     code: room.code,
     symbol,
-    quick: room.quick
+    quick: room.quick,
+    infinity: Boolean(room.game.infinity)
   });
 }
 
-function createRoom(socket, quick = false) {
+function createRoom(socket, quick = false, infinity = false) {
   if (rooms.size >= MAX_ROOMS) {
     socket.emit("notice", "Server is busy. Try again.");
     return null;
@@ -204,11 +362,14 @@ function createRoom(socket, quick = false) {
   const room = {
     code: generateCode(),
     sessionId: crypto.randomUUID(),
-    game: XO.createGame(),
+    game: XO.createGame({ infinity }),
     players: { X: null, O: null },
+    profiles: { X: null, O: null },
+    seats: { X: null, O: null },
     rematch: new Set(),
     quick,
-    updated: Date.now()
+    updated: Date.now(),
+    emotes: new Map()
   };
 
   rooms.set(room.code, room);
@@ -226,7 +387,7 @@ function joinRoom(socket, room) {
 
   waiting.delete(room.code);
   assign(socket, room, "O");
-  Speed.start(room.game, clock());
+  Speed.start(room.game, clock(), INTRO_MS);
   room.updated = Date.now();
   broadcast(room);
   return true;
@@ -278,13 +439,24 @@ io.on("connection", socket => {
     return true;
   }
 
-  socket.on("create", () => {
-    if (!allowed() || socket.data.code) return;
-    createRoom(socket, false);
+  // Clients send { token, name, avatar } on connect so Home can show
+  // server-verified trophies, and again with create/join/quick.
+  socket.on("hello", profile => {
+    if (!allowed()) return;
+    setProfile(socket, profile);
   });
 
-  socket.on("join", code => {
+  socket.on("create", options => {
     if (!allowed() || socket.data.code) return;
+    setProfile(socket, options?.profile);
+    createRoom(socket, false, Boolean(options?.infinity));
+  });
+
+  socket.on("join", payload => {
+    if (!allowed() || socket.data.code) return;
+    // Older clients send the bare code string.
+    const code = typeof payload === "string" ? payload : payload?.code;
+    if (payload && typeof payload === "object") setProfile(socket, payload.profile);
     if (typeof code !== "string" || !/^[A-F0-9]{8}$/i.test(code)) {
       socket.emit("notice", "Invalid room code.");
       return;
@@ -297,17 +469,45 @@ io.on("connection", socket => {
     joinRoom(socket, room);
   });
 
-  socket.on("quick", () => {
+  socket.on("quick", options => {
     if (!allowed() || socket.data.code) return;
+    setProfile(socket, options?.profile);
+    const infinity = Boolean(options?.infinity);
     for (const code of waiting) {
       const room = rooms.get(code);
-      if (room && room.quick && !room.players.O) {
-        joinRoom(socket, room);
-        return;
+      if (!room || !room.quick || room.players.O) {
+        waiting.delete(code);
+        continue;
       }
-      waiting.delete(code);
+      // Only pair players who picked the same mode.
+      if (Boolean(room.game.infinity) !== infinity) continue;
+      joinRoom(socket, room);
+      return;
     }
-    createRoom(socket, true);
+    createRoom(socket, true, infinity);
+  });
+
+  // Quick emotes: validated, rate limited per player, relayed to the rival.
+  socket.on("emote", (index, acknowledge) => {
+    const reply = ok => { if (typeof acknowledge === "function") acknowledge({ ok }); };
+    if (!allowed()) return reply(false);
+
+    const room = rooms.get(socket.data.code);
+    const symbol = socket.data.symbol;
+    if (!room || !room.players.O || room.players[symbol] !== socket.id) return reply(false);
+    if (!Number.isInteger(index) || index < 0 || index >= Ranks.EMOTES.length) return reply(false);
+
+    const now = Date.now();
+    const recent = (room.emotes.get(symbol) || []).filter(t => now - t < EMOTE_WINDOW_MS);
+    if ((recent.length && now - recent[recent.length - 1] < EMOTE_GAP_MS) || recent.length >= EMOTE_BURST) {
+      room.emotes.set(symbol, recent);
+      return reply(false);
+    }
+    recent.push(now);
+    room.emotes.set(symbol, recent);
+
+    socket.to(room.code).emit("emote", { symbol, index });
+    reply(true);
   });
 
   socket.on("move", (payload, acknowledge) => {

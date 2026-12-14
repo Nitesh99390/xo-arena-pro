@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="ice">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
@@ -11,7 +11,15 @@
   <meta name="apple-mobile-web-app-title" content="XO Arena">
   <meta name="description" content="Tic tac toe on a 15-second clock. Play online, with a friend or against the computer.">
   <title>XO Arena Pro</title>
-<meta name="claude:search" content="A mobile tic tac toe game on a 15-second clock. Tap a square to place your mark against the computer at three levels or pass the phone to a friend. If nobody gets three in a row, the faster player wins. Neon ice-blue X and pink O on a deep violet arena with a glowing timer ring around the board.">
+  <meta name="claude:search" content="A mobile arcade tic tac toe game on a 15-second clock. Play online with a nickname, avatar and trophy rank, against the computer or pass the phone. Infinity Mode keeps only three marks per player. Four arena themes, quick emotes, and a global leaderboard.">
+  <meta name="xo-build" content="__BUILD__">
+  <script>
+    // Apply the saved theme before first paint: no flash, no layout shift.
+    try {
+      var t = localStorage.getItem("xo-theme");
+      if (t === "gold" || t === "crimson" || t === "emerald") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
@@ -19,6 +27,9 @@
   <script defer src="/engine.js"></script>
   <script defer src="/socket.io/socket.io.js"></script>
   <script defer src="/speed.js"></script>
+  <script defer src="/ranks.js"></script>
+  <script defer src="/fx.js"></script>
+  <script defer src="/sound.js"></script>
   <script defer src="/speed-ui.js"></script>
   <script defer src="/game.js"></script>
 </head>
@@ -26,33 +37,34 @@
   <!-- Shared gradients for every X and O on the page -->
   <svg class="defs" aria-hidden="true" focusable="false">
     <defs>
+      <!-- Stop colours come from the theme's CSS variables -->
       <linearGradient id="gx" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#e9fffd"/>
-        <stop offset=".3" stop-color="#6ffbee"/>
-        <stop offset=".75" stop-color="#20c9d6"/>
-        <stop offset="1" stop-color="#1497b8"/>
+        <stop class="x1" offset="0"/>
+        <stop class="x2" offset=".3"/>
+        <stop class="x3" offset=".75"/>
+        <stop class="x4" offset="1"/>
       </linearGradient>
       <linearGradient id="go" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#fff0f8"/>
-        <stop offset=".3" stop-color="#ff86c0"/>
-        <stop offset=".75" stop-color="#f2388f"/>
-        <stop offset="1" stop-color="#b81d6c"/>
+        <stop class="o1" offset="0"/>
+        <stop class="o2" offset=".3"/>
+        <stop class="o3" offset=".75"/>
+        <stop class="o4" offset="1"/>
       </linearGradient>
       <linearGradient id="gv" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="#fff6cc"/>
         <stop offset=".45" stop-color="#ffd447"/>
         <stop offset="1" stop-color="#ff9d2e"/>
       </linearGradient>
-      <radialGradient id="glowx"><stop offset="0" stop-color="#3df5e4" stop-opacity=".55"/><stop offset="1" stop-color="#3df5e4" stop-opacity="0"/></radialGradient>
-      <radialGradient id="glowo"><stop offset="0" stop-color="#ff5aa5" stop-opacity=".55"/><stop offset="1" stop-color="#ff5aa5" stop-opacity="0"/></radialGradient>
+      <radialGradient id="glowx"><stop class="gx-a" offset="0"/><stop class="gx-b" offset="1"/></radialGradient>
+      <radialGradient id="glowo"><stop class="go-a" offset="0"/><stop class="go-b" offset="1"/></radialGradient>
       <radialGradient id="glowv"><stop offset="0" stop-color="#ffcf3d" stop-opacity=".6"/><stop offset="1" stop-color="#ffcf3d" stop-opacity="0"/></radialGradient>
       <symbol id="sx" viewBox="0 0 100 100">
-        <path d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17" stroke-linecap="round" fill="none"/>
+        <path class="xs" d="M27 31L73 77M73 31L27 77" stroke-width="17" stroke-linecap="round" fill="none"/>
         <path d="M27 27L73 73M73 27L27 73" stroke="url(#gx)" stroke-width="17" stroke-linecap="round" fill="none"/>
         <path d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2" stroke-linecap="round" fill="none"/>
       </symbol>
       <symbol id="so" viewBox="0 0 100 100">
-        <circle cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16" fill="none"/>
+        <circle class="os" cx="50" cy="54" r="25" stroke-width="16" fill="none"/>
         <circle cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" fill="none"/>
         <path d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2" stroke-linecap="round" fill="none"/>
       </symbol>
@@ -60,6 +72,16 @@
         <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="#7a3d00" transform="translate(0 4)"/>
         <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="url(#gv)"/>
         <path d="M54 14L32 50" stroke="#fff" stroke-opacity=".8" stroke-width="3" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="strophy" viewBox="0 0 24 24">
+        <path d="M7 3h10v4a5 5 0 0 1-10 0z" fill="currentColor"/>
+        <path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
+        <path d="M10.5 12h3v4h-3zM8 17h8v3H8z" fill="currentColor"/>
+      </symbol>
+      <symbol id="sshield" viewBox="0 0 24 24">
+        <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z" fill="currentColor"/>
+        <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11z" fill="#000" fill-opacity=".18"/>
+        <path d="M12 7l1.6 3.3 3.6.5-2.6 2.5.6 3.6L12 15.2l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5z" fill="#fff" fill-opacity=".9"/>
       </symbol>
     </defs>
   </svg>
@@ -79,6 +101,13 @@
         </div>
         <div class="topbar-actions">
           <span class="net" id="net"><i id="networkDot"></i><span id="networkText">Connecting</span></span>
+          <button id="install" class="chip-btn chip-install" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+            Install
+          </button>
+          <button id="leaderboardBtn" class="icon-btn icon-gold" aria-label="Leaderboard">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#strophy"/></svg>
+          </button>
           <button id="sound" class="icon-btn" aria-label="Sound on" aria-pressed="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke-width="1.5"/>
@@ -88,6 +117,21 @@
           </button>
         </div>
       </header>
+
+      <button id="profileBar" class="profile-bar" aria-label="Edit your profile">
+        <span class="avatar avatar-lg" id="homeAvatar" data-avatar="0" aria-hidden="true">🦊</span>
+        <span class="profile-main">
+          <strong id="homeName">Player</strong>
+          <span class="profile-sub">
+            <span class="rank-badge" id="homeRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
+            <span class="rank-progress" aria-hidden="true"><i id="homeProgress"></i></span>
+          </span>
+        </span>
+        <span class="profile-stats">
+          <span class="trophies"><svg aria-hidden="true"><use href="#strophy"/></svg><b id="homeTrophies">0</b></span>
+          <span class="streak" id="homeStreak" hidden>🔥 <b id="homeStreakValue">0</b></span>
+        </span>
+      </button>
 
       <div class="hero">
         <svg class="hero-floor" viewBox="0 0 360 220" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
@@ -131,10 +175,16 @@
 
       <div class="title-block">
         <h1>XO Arena</h1>
-        <p>Tic tac toe on a 15-second clock. No line at the end? The faster player wins.</p>
+        <p id="modeBlurb">Tic tac toe on a 15-second clock. No line at the end? The faster player wins.</p>
       </div>
 
       <div class="lobby">
+        <div class="mode-toggle" role="radiogroup" aria-label="Game mode">
+          <i class="mode-pill" aria-hidden="true"></i>
+          <button data-mode="speed" role="radio" aria-checked="true" class="selected">⚡ Speed Clash</button>
+          <button data-mode="infinity" role="radio" aria-checked="false">∞ Infinity</button>
+        </div>
+
         <button id="quick" class="btn btn-hero">
           <span class="btn-hero-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/></svg>
@@ -182,6 +232,16 @@
           </button>
         </div>
 
+        <div class="theme-row">
+          <h2 class="group-title">Arena theme</h2>
+          <div class="themes" role="radiogroup" aria-label="Arena theme">
+            <button class="swatch" data-theme-pick="ice" role="radio" aria-checked="true" aria-label="Cyber Ice"><i></i><span>Cyber Ice</span></button>
+            <button class="swatch" data-theme-pick="gold" role="radio" aria-checked="false" aria-label="Royal Gold"><i></i><span>Royal Gold</span></button>
+            <button class="swatch" data-theme-pick="crimson" role="radio" aria-checked="false" aria-label="Crimson Fury"><i></i><span>Crimson Fury</span></button>
+            <button class="swatch" data-theme-pick="emerald" role="radio" aria-checked="false" aria-label="Emerald Matrix"><i></i><span>Emerald Matrix</span></button>
+          </div>
+        </div>
+
         <div class="stats" id="platformStats" hidden>
           <div><strong id="activeUsers">--</strong><small>online now</small></div>
           <div><strong id="totalMatches">--</strong><small>matches played</small></div>
@@ -224,10 +284,13 @@
 
       <div class="plates">
         <div class="plate plate-x" id="cardX">
-          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
+          <span class="plate-face">
+            <span class="avatar" id="avatarX" aria-hidden="true">🦊</span>
+            <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
+          </span>
           <div class="plate-info">
             <small id="labelX">You</small>
-            <span class="plate-avg">avg <b id="avgX">--</b></span>
+            <span class="plate-avg"><i class="tier-dot" id="tierX" data-tier="bronze"></i>avg <b id="avgX">--</b></span>
           </div>
           <strong id="scoreX" class="plate-score">0</strong>
         </div>
@@ -235,9 +298,12 @@
           <strong id="scoreO" class="plate-score">0</strong>
           <div class="plate-info">
             <small id="labelO">Computer</small>
-            <span class="plate-avg">avg <b id="avgO">--</b></span>
+            <span class="plate-avg">avg <b id="avgO">--</b><i class="tier-dot" id="tierO" data-tier="bronze"></i></span>
           </div>
-          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
+          <span class="plate-face">
+            <span class="avatar" id="avatarO" aria-hidden="true">🤖</span>
+            <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
+          </span>
         </div>
         <span class="plate-vs" id="scoreD" aria-label="Round">1</span>
       </div>
@@ -245,11 +311,14 @@
       <p class="turn" aria-live="polite"><i id="turnDot"></i><span id="status">Your turn</span></p>
 
       <div class="stage">
-        <div class="board-shell" id="boardShell">
+        <div class="board-shell" id="boardShell" data-turn="X">
+          <i class="turn-glow glow-x" aria-hidden="true"></i>
+          <i class="turn-glow glow-o" aria-hidden="true"></i>
           <svg class="ring" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
             <path class="ring-track" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
             <path class="ring-bar" id="speedProgress" pathLength="1" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
           </svg>
+          <div class="emote-layer" id="emoteLayer" aria-hidden="true"></div>
           <div id="board" class="board" role="grid" aria-label="Board">
             <svg class="win-layer" viewBox="0 0 100 100" aria-hidden="true">
               <line id="winLineGlow" pathLength="1"/>
@@ -263,6 +332,8 @@
           <span class="clock-unit">sec</span>
         </div>
       </div>
+
+      <div class="emotes" id="emotes" role="group" aria-label="Quick emotes" hidden></div>
 
       <div class="actions">
         <button id="restart" class="btn btn-primary">Restart round</button>
@@ -279,6 +350,7 @@
       <p id="victoryReason" class="sheet-kicker">Three in a row</p>
       <h2 id="victoryTitle">You win</h2>
       <p id="timeComparison" class="sheet-detail"></p>
+      <p id="rewardChip" class="reward-chip" hidden></p>
 
       <div class="race" aria-label="Average time per move">
         <div class="race-row race-x">
@@ -299,6 +371,67 @@
         <button id="sheetHome" class="btn btn-ghost">Home</button>
         <button id="sheetNext" class="btn btn-primary">Next round</button>
       </div>
+    </section>
+
+    <!-- ======================= VS CLASH INTRO ======================= -->
+    <div id="vsIntro" class="vs" aria-hidden="true" hidden>
+      <div class="vs-side vs-x">
+        <span class="avatar avatar-xl" id="vsAvatarX">🦊</span>
+        <strong id="vsNameX">You</strong>
+        <span class="rank-badge" id="vsRankX" data-tier="bronze"><svg><use href="#sshield"/></svg><span>Bronze</span></span>
+      </div>
+      <div class="vs-mark"><span>VS</span></div>
+      <div class="vs-side vs-o">
+        <span class="avatar avatar-xl" id="vsAvatarO">🤖</span>
+        <strong id="vsNameO">Rival</strong>
+        <span class="rank-badge" id="vsRankO" data-tier="bronze"><svg><use href="#sshield"/></svg><span>Bronze</span></span>
+      </div>
+      <p class="vs-mode" id="vsMode">Speed Clash</p>
+    </div>
+
+    <!-- ======================= MODALS ======================= -->
+    <div id="modalScrim" class="scrim modal-scrim" hidden></div>
+
+    <section id="profileModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="profileTitle" hidden>
+      <header class="modal-head">
+        <h2 id="profileTitle">Your profile</h2>
+        <button class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <label class="field">
+        <span>Nickname</span>
+        <input id="nameInput" maxlength="16" autocomplete="nickname" spellcheck="false" placeholder="Pick a nickname">
+      </label>
+      <div class="field">
+        <span>Avatar</span>
+        <div class="avatar-grid" id="avatarGrid" role="radiogroup" aria-label="Avatar"></div>
+      </div>
+      <div class="rank-card">
+        <span class="rank-badge rank-badge-lg" id="profileRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
+        <div class="rank-meter"><i id="profileProgress"></i></div>
+        <small id="profileNext">100 trophies to Silver</small>
+        <dl class="rank-stats">
+          <div><dt>Trophies</dt><dd id="pTrophies">0</dd></div>
+          <div><dt>Wins</dt><dd id="pWins">0</dd></div>
+          <div><dt>Streak</dt><dd id="pStreak">0</dd></div>
+          <div><dt>Best</dt><dd id="pBest">0</dd></div>
+        </dl>
+        <small class="rank-note">Trophies come from online matches: win +30 (+5 per streak), lose −12.</small>
+      </div>
+      <button id="profileSave" class="btn btn-primary">Save</button>
+    </section>
+
+    <section id="leaderboardModal" class="modal modal-tall" role="dialog" aria-modal="true" aria-labelledby="boardTitle" hidden>
+      <header class="modal-head">
+        <h2 id="boardTitle">Leaderboard</h2>
+        <button class="icon-btn" data-close aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <p class="modal-sub">Top 25 players by trophies</p>
+      <ol class="board-list" id="boardList"></ol>
+      <p class="board-empty" id="boardEmpty" hidden>No ranked matches yet. Win online to be first!</p>
     </section>
 
     <div id="message" class="toast" role="status" aria-live="polite"></div>

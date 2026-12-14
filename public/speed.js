@@ -20,9 +20,10 @@
     };
   }
 
-  function start(game, now) {
+  // `grace` delays the first clock (e.g. while the VS intro plays).
+  function start(game, now, grace = 0) {
     game.speed = create();
-    game.speed.started = now;
+    game.speed.started = now + Math.max(0, grace);
     game.speed.active = true;
     return game;
   }
@@ -41,6 +42,12 @@
 
   function remaining(game, now) {
     return Math.max(0, LIMIT - elapsed(game, now));
+  }
+
+  // Milliseconds until the clock starts running (intro grace), else 0.
+  function pending(game, now) {
+    if (!game.speed?.active || game.speed.started === null) return 0;
+    return Math.max(0, game.speed.started - now);
   }
 
   function compare(speed) {
@@ -116,6 +123,11 @@
       return { accepted: false, changed: false };
     }
 
+    // No moves while the intro grace is still running.
+    if (pending(game, now) > 0) {
+      return { accepted: false, changed: false };
+    }
+
     if (timeout(game, now)) {
       return { accepted: false, changed: true };
     }
@@ -160,6 +172,7 @@
     average,
     elapsed,
     remaining,
+    pending,
     compare
   };
 });
