@@ -12,6 +12,9 @@ services:
       NODE_ENV: production
       PORT: 3000
       DB_PATH: /data/arena.db
+      # Optional Telegram sign-in / Mini App. Empty = guest-only (default).
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8090}:3000"
     volumes:

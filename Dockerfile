@@ -6,17 +6,19 @@ COPY package.json package-lock.json ./
 
 RUN npm ci --omit=dev --ignore-scripts
 
-COPY server.js database.js backup.js tests.js ./
+COPY server.js database.js telegram-auth.js backup.js tests.js ./
 COPY public ./public
 
 RUN node --check server.js \
     && node --check database.js \
+    && node --check telegram-auth.js \
     && node --check backup.js \
     && node --check public/engine.js \
     && node --check public/speed.js \
     && node --check public/ranks.js \
     && node --check public/fx.js \
     && node --check public/sound.js \
+    && node --check public/telegram.js \
     && node --check public/sw.js \
     && node --check public/speed-ui.js \
     && node --check public/game.js \

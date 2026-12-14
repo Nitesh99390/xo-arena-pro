@@ -112,6 +112,7 @@
     document.querySelectorAll("[data-theme-pick]").forEach(button =>
       button.setAttribute("aria-checked", String(button.dataset.themePick === id)));
     readPalette();
+    TG.setColors(palette.ink);
   }
 
   document.querySelectorAll("[data-theme-pick]").forEach(button => {
@@ -168,10 +169,14 @@
   let profile = (() => {
     let saved = null;
     try { saved = JSON.parse(store.get("xo-profile") || "null"); } catch {}
+    const savedName = Ranks.cleanName(saved?.name);
+    const generated = new RegExp("^(" + NICKS.join("|") + ")\\d{2}$");
     const value = {
-      name: Ranks.cleanName(saved?.name) || NICKS[Math.floor(Math.random() * NICKS.length)] + Math.floor(10 + Math.random() * 90),
+      name: savedName || NICKS[Math.floor(Math.random() * NICKS.length)] + Math.floor(10 + Math.random() * 90),
       avatar: Ranks.cleanAvatar(saved?.avatar ?? Math.floor(Math.random() * Ranks.AVATARS.length)),
-      token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken()
+      token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken(),
+      // Whether the player picked this name (a Telegram first name never overrides it).
+      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName))
     };
     store.set("xo-profile", JSON.stringify(value));
     return value;
@@ -182,7 +187,9 @@
   })() || { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
 
   function profilePayload() {
-    return { token: profile.token, name: profile.name, avatar: profile.avatar };
+    const payload = { token: profile.token, name: profile.name, avatar: profile.avatar };
+    if (TG.session) payload.session = TG.session;
+    return payload;
   }
 
   function setAvatar(el, avatar) {
@@ -668,6 +675,7 @@
     $("scoreO").textContent = "0";
     closeSheet(true);
     showScreen("match");
+    TG.backButton(true, () => $("back").onclick());
   }
 
   // ------------------------------------------------------------
@@ -929,6 +937,7 @@
     $("winLineGlow").classList.remove("show");
     $("cardO").classList.remove("thinking");
     showScreen("home");
+    TG.backButton(false);
     $("joinForm").hidden = true;
     $("joinToggle").setAttribute("aria-expanded", "false");
     message(text);
@@ -1070,13 +1079,15 @@
   // Invite link and copy code
   $("invite").onclick = async () => {
     if (!roomCode || quickRoom) return;
-    const url = new URL("/", location.origin);
-    url.searchParams.set("room", roomCode);
+    // Inside Telegram: a t.me/<bot>?startapp=room_<CODE> link via the native share sheet.
+    const link = TG.inviteLink(roomCode);
+    const text = "Play me in XO Arena. Room " + roomCode;
+    if (TG.isMiniApp && TG.share(link, text)) return;
     try {
       if (navigator.share) {
-        await navigator.share({ title: "XO Arena", text: "Play me in XO Arena. Room " + roomCode, url: url.toString() });
+        await navigator.share({ title: "XO Arena", text, url: link });
       } else if (navigator.clipboard) {
-        await navigator.clipboard.writeText(url.toString());
+        await navigator.clipboard.writeText(link);
         message("Invite link copied");
       } else {
         message("Room code: " + roomCode);
@@ -1258,7 +1269,9 @@
 
   $("profileBar").onclick = () => {
     fillProfile();
+    refreshTelegram();
     openModal($("profileModal"));
+    if (!$("tgSignin").hidden) TG.mountWidget($("tgWidget"), signInWithWidget);
   };
 
   $("profileSave").onclick = () => {
@@ -1268,7 +1281,7 @@
       $("nameInput").focus();
       return;
     }
-    profile = { ...profile, name, avatar: draftAvatar };
+    profile = { ...profile, name, avatar: draftAvatar, custom: true };
     store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     if (socket?.connected) socket.emit("hello", profilePayload());
@@ -1379,6 +1392,100 @@
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
     });
   }
+
+  // ------------------------------------------------------------
+  // Telegram: Mini App auto sign-in, browser Login Widget, deep links
+  // ------------------------------------------------------------
+  let pendingRoom = null;
+
+  // Proof that this device owns its guest progress, so the server can fold
+  // it into the Telegram account. A chosen nickname travels too.
+  function guestProof() {
+    return { guestToken: profile.token, name: profile.custom ? profile.name : "", avatar: profile.avatar };
+  }
+
+  function refreshTelegram() {
+    const account = TG.account;
+    const canSignIn = TG.config.telegramEnabled && !TG.isMiniApp && !account;
+    $("homeVerified").hidden = !account;
+    $("tgCard").hidden = !account && !canSignIn;
+    $("tgVerified").hidden = !account;
+    $("tgWho").textContent = account ? (account.username ? "@" + account.username : account.firstName) : "";
+    $("tgLogout").hidden = TG.isMiniApp;
+    $("tgSignin").hidden = !canSignIn;
+  }
+  TG.onChange(refreshTelegram);
+
+  function signedIn(data) {
+    // The server bound or merged this guest: start a fresh guest identity.
+    if (data.guest === "bound" || data.guest === "merged") profile.token = randomToken();
+    const first = Ranks.cleanName(data.telegram?.firstName || "");
+    if (!profile.custom && first) profile.name = first;
+    store.set("xo-profile", JSON.stringify(profile));
+    if (data.profile) setStats(data.profile);
+    updateHome();
+    refreshTelegram();
+    if (socket?.connected) socket.emit("hello", profilePayload());
+    if (data.guest === "merged") message("Guest progress added to your Telegram account");
+  }
+
+  function signInWithWidget(user) {
+    TG.authWidget(user, guestProof())
+      .then(data => {
+        signedIn(data);
+        fillProfile();
+        message("Signed in with Telegram");
+        haptic(HAPTIC.win);
+      })
+      .catch(() => message("Telegram sign-in failed. Please try again."));
+  }
+
+  $("tgLogout").onclick = async () => {
+    await TG.logout();
+    stats = { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
+    store.set("xo-stats", JSON.stringify(stats));
+    updateHome();
+    fillProfile();
+    // Reconnect so the server forgets the Telegram session on this socket.
+    if (socket && mode === "home") {
+      socket.disconnect();
+      socket.connect();
+    }
+    message("Signed out of Telegram");
+  };
+
+  function joinPendingRoom() {
+    if (!pendingRoom || mode !== "home" || joining) return;
+    if (!socket?.connected) {
+      socket?.once("connect", () => setTimeout(joinPendingRoom, 50));
+      return;
+    }
+    const code = pendingRoom;
+    pendingRoom = null;
+    requestRoom("join", { code, profile: profilePayload() });
+  }
+
+  async function initTelegram() {
+    const [, sdk] = await Promise.all([TG.loadConfig(), TG.whenSdk()]);
+    if (sdk && TG.boot()) {
+      TG.setColors(palette.ink);
+      try {
+        const data = await TG.authWebApp(guestProof());
+        signedIn(data);
+        // start_param comes back from the server, read from verified initData.
+        if (data.startParam) {
+          pendingRoom = data.startParam.slice(5);
+          joinPendingRoom();
+        }
+      } catch {
+        message("Telegram sign-in failed. Playing as a guest.");
+      }
+    } else {
+      await TG.loadMe();
+    }
+    refreshTelegram();
+  }
+  initTelegram();
 
   updateNetwork();
 })();

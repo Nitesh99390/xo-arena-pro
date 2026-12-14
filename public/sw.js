@@ -8,7 +8,7 @@
 const BUILD = "__BUILD__";
 const CACHE = "xo-arena-" + BUILD;
 const PRECACHE = "__PRECACHE__";
-const BYPASS = ["/socket.io", "/health", "/stats", "/leaderboard"];
+const BYPASS = ["/socket.io", "/health", "/stats", "/leaderboard", "/auth"];
 
 self.addEventListener("install", event => {
   event.waitUntil(

@@ -1,6 +1,7 @@
 "use strict";
 
 const { DatabaseSync } = require("node:sqlite");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -72,6 +73,11 @@ function addColumn(table, column, definition) {
 addColumn("matches", "mode", "TEXT NOT NULL DEFAULT 'speed'");
 addColumn("matches", "x_player", "TEXT");
 addColumn("matches", "o_player", "TEXT");
+addColumn("players", "telegram_id", "TEXT");
+
+// ALTER TABLE cannot add UNIQUE, so a partial unique index enforces
+// "one player row per Telegram account" while guests keep NULL.
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS players_telegram ON players(telegram_id) WHERE telegram_id IS NOT NULL");
 
 const insert = db.prepare(`
   INSERT INTO matches (
@@ -94,6 +100,27 @@ const statistics = db.prepare(`
 
 const selectPlayer = db.prepare("SELECT * FROM players WHERE id = ?");
 
+const selectByTelegram = db.prepare("SELECT * FROM players WHERE telegram_id = ?");
+const bindTelegram = db.prepare("UPDATE players SET telegram_id = ?, updated_at = ? WHERE id = ? AND telegram_id IS NULL");
+const deletePlayer = db.prepare("DELETE FROM players WHERE id = ? AND telegram_id IS NULL");
+const createTelegramPlayer = db.prepare(`
+  INSERT INTO players (id, name, avatar, telegram_id, created_at, updated_at)
+  VALUES (?,?,?,?,?,?)
+  ON CONFLICT(id) DO NOTHING
+`);
+const mergeInto = db.prepare(`
+  UPDATE players SET
+    trophies = trophies + ?, wins = wins + ?, losses = losses + ?, matches = matches + ?,
+    streak = MAX(streak, ?), best_streak = MAX(best_streak, ?),
+    speed_total_ms = speed_total_ms + ?, speed_moves = speed_moves + ?,
+    best_avg_ms = CASE
+      WHEN ? IS NULL THEN best_avg_ms
+      WHEN best_avg_ms IS NULL THEN ?
+      ELSE MIN(best_avg_ms, ?) END,
+    updated_at = ?
+  WHERE id = ?
+`);
+
 const createPlayer = db.prepare(`
   INSERT INTO players (id, name, avatar, created_at, updated_at)
   VALUES (?,?,?,?,?)
@@ -115,7 +142,7 @@ const updatePlayer = db.prepare(`
 
 const topPlayers = db.prepare(`
   SELECT name, avatar, trophies, wins, losses, matches, streak, best_streak,
-         best_avg_ms, speed_total_ms, speed_moves
+         best_avg_ms, speed_total_ms, speed_moves, telegram_id
   FROM players
   WHERE matches > 0
   ORDER BY trophies DESC, wins DESC, COALESCE(best_avg_ms, 1e12) ASC, created_at ASC
@@ -172,7 +199,8 @@ function publicPlayer(row) {
     bestStreak: row.best_streak,
     avgMs: avgMs === null ? null : Math.round(avgMs),
     bestAvgMs: row.best_avg_ms === null || row.best_avg_ms === undefined ? null : Math.round(row.best_avg_ms),
-    tier: Ranks.tier(row.trophies).id
+    tier: Ranks.tier(row.trophies).id,
+    verified: Boolean(row.telegram_id)
   };
 }
 
@@ -185,6 +213,70 @@ function getPlayer(id) {
 function touchPlayer(id, name, avatar) {
   renamePlayer.run(name, avatar, Date.now(), id, name, avatar);
   return getPlayer(id);
+}
+
+// A guest token may only drive an unbound row. Once a guest row is bound
+// to (or merged into) a Telegram account, the guest token stops counting.
+function guestUsable(id) {
+  const row = selectPlayer.get(id);
+  return !row || !row.telegram_id;
+}
+
+function telegramPlayerId(telegramId) {
+  return crypto.createHash("sha256").update("xo-telegram:" + telegramId).digest("hex");
+}
+
+// Find or create the single player row for a verified Telegram account and,
+// when the caller proves a guest identity (by its secret token), fold that
+// guest's progress in. Never touches a guest row bound to another account.
+// Returns { id, player, guest: "none" | "bound" | "merged" | "skipped" }.
+function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
+  const tid = String(telegramId);
+  if (!/^\d{1,20}$/.test(tid)) throw new Error("Invalid Telegram id");
+  const now = Date.now();
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    let account = selectByTelegram.get(tid);
+    let guest = guestId ? selectPlayer.get(guestId) : null;
+    let outcome = "none";
+
+    if (guest && guest.telegram_id) {
+      // Already ours (same device again) or someone else's: never move it.
+      outcome = guest.telegram_id === tid ? "none" : "skipped";
+      guest = null;
+    }
+
+    if (!account && guest) {
+      bindTelegram.run(tid, now, guest.id);
+      account = selectByTelegram.get(tid);
+      outcome = "bound";
+    } else if (!account) {
+      createTelegramPlayer.run(telegramPlayerId(tid), name, avatar, tid, now, now);
+      account = selectByTelegram.get(tid);
+    } else if (guest && guest.id !== account.id) {
+      const bestAvg = guest.best_avg_ms === undefined ? null : guest.best_avg_ms;
+      mergeInto.run(
+        guest.trophies, guest.wins, guest.losses, guest.matches,
+        guest.streak, guest.best_streak, guest.speed_total_ms, guest.speed_moves,
+        bestAvg, bestAvg, bestAvg, now, account.id
+      );
+      deletePlayer.run(guest.id);
+      outcome = "merged";
+    }
+
+    if (!account) throw new Error("Unable to create Telegram player");
+    // A freshly bound row takes the sign-in name; an existing account is
+    // renamed only when the player explicitly chose a nickname.
+    if (outcome === "bound" || rename) {
+      renamePlayer.run(name, avatar, now, account.id, name, avatar);
+    }
+    db.exec("COMMIT");
+    return { id: account.id, player: getPlayer(account.id), guest: outcome };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
 }
 
 function applyResult(player, symbol, game) {
@@ -263,4 +355,7 @@ function close() {
   } catch {}
 }
 
-module.exports = { save, record, getPlayer, touchPlayer, leaderboard, stats, health, close };
+module.exports = {
+  save, record, getPlayer, touchPlayer, leaderboard, stats, health, close,
+  linkTelegram, guestUsable, telegramPlayerId
+};

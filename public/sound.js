@@ -165,8 +165,18 @@
   };
 
   // Safe haptics: feature-checked, swallowed errors, off when muted.
+  // Inside Telegram the native HapticFeedback API is used instead.
+  function hapticKind(pattern) {
+    if (pattern === HAPTIC.win) return "success";
+    if (pattern === HAPTIC.lose) return "error";
+    if (pattern === HAPTIC.warn) return "warning";
+    if (typeof pattern === "number") return pattern <= 6 ? "select" : "light";
+    return "medium";
+  }
+
   function haptic(pattern) {
     if (!enabled) return;
+    if (window.TG && window.TG.haptic(hapticKind(pattern))) return;
     try {
       if (typeof navigator.vibrate === "function") navigator.vibrate(pattern);
     } catch {}

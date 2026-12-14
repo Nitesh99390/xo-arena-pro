@@ -17,10 +17,10 @@ const check = process.argv.includes("--check");
 // Files the installer must contain, in addition to whatever it already embeds.
 const REQUIRED = [
   "public/engine.js", "public/speed.js", "public/ranks.js", "public/fx.js",
-  "public/sound.js", "public/speed-ui.js", "public/game.js", "public/sw.js",
+  "public/sound.js", "public/telegram.js", "public/speed-ui.js", "public/game.js", "public/sw.js",
   "public/index.html", "public/style.css", "public/manifest.webmanifest",
   "public/icon.svg", "public/icon-192.png", "public/icon-512.png",
-  "package.json", "database.js", "backup.js", "server.js", "tests.js",
+  "package.json", "database.js", "telegram-auth.js", "backup.js", "server.js", "tests.js",
   "Dockerfile", "compose.yaml", ".dockerignore"
 ];
 

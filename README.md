@@ -31,6 +31,23 @@ PORT=8090 bash xo-arena-pro.sh
 - Health: `http://127.0.0.1:8090/health`
 - Leaderboard (top 25): `http://127.0.0.1:8090/leaderboard`
 
+## Telegram sign-in (optional)
+Leave these empty for guest-only play. To enable, set in `.env`:
+
+```
+TELEGRAM_BOT_TOKEN=123456:ABC...   # from @BotFather, never commit it
+TELEGRAM_BOT_USERNAME=YourBot      # without @
+```
+
+Then in @BotFather: `/setdomain` → your game domain (Login Widget), and
+`/newapp` or Bot Settings → Configure Mini App → your game URL, so
+`https://t.me/YourBot?startapp=room_<CODE>` invite links open the game.
+Identities are verified server-side (Mini App `initData` HMAC with the
+`WebAppData` key, Login Widget HMAC with `SHA256(token)`, both refused after
+24h). Sessions are HMAC-signed with a key derived from the bot token, so
+rotating the token in BotFather signs everyone out. Guest progress is merged
+into the Telegram account only by the device that holds that guest's secret.
+
 ## Development
 - Tests (Node 24+ for `node:sqlite`): `DB_PATH=:memory: npm test`
 - After changing any file, regenerate the one-shot installer:

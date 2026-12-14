@@ -24,12 +24,15 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="/style.css">
+  <!-- Telegram Mini App SDK: async, never blocks first paint -->
+  <script async id="tgWebAppSdk" src="https://telegram.org/js/telegram-web-app.js"></script>
   <script defer src="/engine.js"></script>
   <script defer src="/socket.io/socket.io.js"></script>
   <script defer src="/speed.js"></script>
   <script defer src="/ranks.js"></script>
   <script defer src="/fx.js"></script>
   <script defer src="/sound.js"></script>
+  <script defer src="/telegram.js"></script>
   <script defer src="/speed-ui.js"></script>
   <script defer src="/game.js"></script>
 </head>
@@ -78,6 +81,10 @@
         <path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
         <path d="M10.5 12h3v4h-3zM8 17h8v3H8z" fill="currentColor"/>
       </symbol>
+      <symbol id="stg" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="11" fill="#2aabee"/>
+        <path d="M5.6 11.7l10.6-4.3c.5-.2 1 .1.8.9l-1.8 8.5c-.1.6-.5.7-1 .5l-2.8-2.1-1.4 1.3c-.2.2-.3.3-.6.3l.2-2.9 5.2-4.7c.2-.2 0-.3-.3-.1l-6.4 4-2.8-.9c-.6-.2-.6-.6.3-.5z" fill="#fff"/>
+      </symbol>
       <symbol id="sshield" viewBox="0 0 24 24">
         <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z" fill="currentColor"/>
         <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11z" fill="#000" fill-opacity=".18"/>
@@ -121,7 +128,7 @@
       <button id="profileBar" class="profile-bar" aria-label="Edit your profile">
         <span class="avatar avatar-lg" id="homeAvatar" data-avatar="0" aria-hidden="true">🦊</span>
         <span class="profile-main">
-          <strong id="homeName">Player</strong>
+          <strong><span id="homeName">Player</span><svg class="tg-check" id="homeVerified" viewBox="0 0 24 24" aria-label="Telegram verified" hidden><use href="#stg"/></svg></strong>
           <span class="profile-sub">
             <span class="rank-badge" id="homeRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
             <span class="rank-progress" aria-hidden="true"><i id="homeProgress"></i></span>
@@ -406,6 +413,17 @@
       <div class="field">
         <span>Avatar</span>
         <div class="avatar-grid" id="avatarGrid" role="radiogroup" aria-label="Avatar"></div>
+      </div>
+      <div class="tg-card" id="tgCard" hidden>
+        <div class="tg-verified" id="tgVerified" hidden>
+          <svg aria-hidden="true"><use href="#stg"/></svg>
+          <span><strong>Telegram Verified</strong><small id="tgWho"></small></span>
+          <button type="button" class="chip-btn chip-quiet" id="tgLogout">Sign out</button>
+        </div>
+        <div class="tg-signin" id="tgSignin" hidden>
+          <p>Sign in with Telegram to keep your trophies on every device.</p>
+          <div class="tg-widget" id="tgWidget"></div>
+        </div>
       </div>
       <div class="rank-card">
         <span class="rank-badge rank-badge-lg" id="profileRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>

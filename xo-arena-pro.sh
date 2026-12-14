@@ -571,6 +571,7 @@ cat > database.js <<'DATABASE'
 "use strict";
 
 const { DatabaseSync } = require("node:sqlite");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -642,6 +643,11 @@ function addColumn(table, column, definition) {
 addColumn("matches", "mode", "TEXT NOT NULL DEFAULT 'speed'");
 addColumn("matches", "x_player", "TEXT");
 addColumn("matches", "o_player", "TEXT");
+addColumn("players", "telegram_id", "TEXT");
+
+// ALTER TABLE cannot add UNIQUE, so a partial unique index enforces
+// "one player row per Telegram account" while guests keep NULL.
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS players_telegram ON players(telegram_id) WHERE telegram_id IS NOT NULL");
 
 const insert = db.prepare(`
   INSERT INTO matches (
@@ -664,6 +670,27 @@ const statistics = db.prepare(`
 
 const selectPlayer = db.prepare("SELECT * FROM players WHERE id = ?");
 
+const selectByTelegram = db.prepare("SELECT * FROM players WHERE telegram_id = ?");
+const bindTelegram = db.prepare("UPDATE players SET telegram_id = ?, updated_at = ? WHERE id = ? AND telegram_id IS NULL");
+const deletePlayer = db.prepare("DELETE FROM players WHERE id = ? AND telegram_id IS NULL");
+const createTelegramPlayer = db.prepare(`
+  INSERT INTO players (id, name, avatar, telegram_id, created_at, updated_at)
+  VALUES (?,?,?,?,?,?)
+  ON CONFLICT(id) DO NOTHING
+`);
+const mergeInto = db.prepare(`
+  UPDATE players SET
+    trophies = trophies + ?, wins = wins + ?, losses = losses + ?, matches = matches + ?,
+    streak = MAX(streak, ?), best_streak = MAX(best_streak, ?),
+    speed_total_ms = speed_total_ms + ?, speed_moves = speed_moves + ?,
+    best_avg_ms = CASE
+      WHEN ? IS NULL THEN best_avg_ms
+      WHEN best_avg_ms IS NULL THEN ?
+      ELSE MIN(best_avg_ms, ?) END,
+    updated_at = ?
+  WHERE id = ?
+`);
+
 const createPlayer = db.prepare(`
   INSERT INTO players (id, name, avatar, created_at, updated_at)
   VALUES (?,?,?,?,?)
@@ -685,7 +712,7 @@ const updatePlayer = db.prepare(`
 
 const topPlayers = db.prepare(`
   SELECT name, avatar, trophies, wins, losses, matches, streak, best_streak,
-         best_avg_ms, speed_total_ms, speed_moves
+         best_avg_ms, speed_total_ms, speed_moves, telegram_id
   FROM players
   WHERE matches > 0
   ORDER BY trophies DESC, wins DESC, COALESCE(best_avg_ms, 1e12) ASC, created_at ASC
@@ -742,7 +769,8 @@ function publicPlayer(row) {
     bestStreak: row.best_streak,
     avgMs: avgMs === null ? null : Math.round(avgMs),
     bestAvgMs: row.best_avg_ms === null || row.best_avg_ms === undefined ? null : Math.round(row.best_avg_ms),
-    tier: Ranks.tier(row.trophies).id
+    tier: Ranks.tier(row.trophies).id,
+    verified: Boolean(row.telegram_id)
   };
 }
 
@@ -755,6 +783,70 @@ function getPlayer(id) {
 function touchPlayer(id, name, avatar) {
   renamePlayer.run(name, avatar, Date.now(), id, name, avatar);
   return getPlayer(id);
+}
+
+// A guest token may only drive an unbound row. Once a guest row is bound
+// to (or merged into) a Telegram account, the guest token stops counting.
+function guestUsable(id) {
+  const row = selectPlayer.get(id);
+  return !row || !row.telegram_id;
+}
+
+function telegramPlayerId(telegramId) {
+  return crypto.createHash("sha256").update("xo-telegram:" + telegramId).digest("hex");
+}
+
+// Find or create the single player row for a verified Telegram account and,
+// when the caller proves a guest identity (by its secret token), fold that
+// guest's progress in. Never touches a guest row bound to another account.
+// Returns { id, player, guest: "none" | "bound" | "merged" | "skipped" }.
+function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
+  const tid = String(telegramId);
+  if (!/^\d{1,20}$/.test(tid)) throw new Error("Invalid Telegram id");
+  const now = Date.now();
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    let account = selectByTelegram.get(tid);
+    let guest = guestId ? selectPlayer.get(guestId) : null;
+    let outcome = "none";
+
+    if (guest && guest.telegram_id) {
+      // Already ours (same device again) or someone else's: never move it.
+      outcome = guest.telegram_id === tid ? "none" : "skipped";
+      guest = null;
+    }
+
+    if (!account && guest) {
+      bindTelegram.run(tid, now, guest.id);
+      account = selectByTelegram.get(tid);
+      outcome = "bound";
+    } else if (!account) {
+      createTelegramPlayer.run(telegramPlayerId(tid), name, avatar, tid, now, now);
+      account = selectByTelegram.get(tid);
+    } else if (guest && guest.id !== account.id) {
+      const bestAvg = guest.best_avg_ms === undefined ? null : guest.best_avg_ms;
+      mergeInto.run(
+        guest.trophies, guest.wins, guest.losses, guest.matches,
+        guest.streak, guest.best_streak, guest.speed_total_ms, guest.speed_moves,
+        bestAvg, bestAvg, bestAvg, now, account.id
+      );
+      deletePlayer.run(guest.id);
+      outcome = "merged";
+    }
+
+    if (!account) throw new Error("Unable to create Telegram player");
+    // A freshly bound row takes the sign-in name; an existing account is
+    // renamed only when the player explicitly chose a nickname.
+    if (outcome === "bound" || rename) {
+      renamePlayer.run(name, avatar, now, account.id, name, avatar);
+    }
+    db.exec("COMMIT");
+    return { id: account.id, player: getPlayer(account.id), guest: outcome };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
 }
 
 function applyResult(player, symbol, game) {
@@ -833,7 +925,10 @@ function close() {
   } catch {}
 }
 
-module.exports = { save, record, getPlayer, touchPlayer, leaderboard, stats, health, close };
+module.exports = {
+  save, record, getPlayer, touchPlayer, leaderboard, stats, health, close,
+  linkTelegram, guestUsable, telegramPlayerId
+};
 DATABASE
 
 cat > backup.js <<'BACKUP'
@@ -939,6 +1034,7 @@ const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
 const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
+const Telegram = require("./telegram-auth.js");
 
 const PUBLIC = path.join(__dirname, "public");
 const MAX_ROOMS = 500;
@@ -969,6 +1065,7 @@ const files = new Map([
   ["/ranks.js", ["ranks.js", "text/javascript; charset=utf-8"]],
   ["/fx.js", ["fx.js", "text/javascript; charset=utf-8"]],
   ["/sound.js", ["sound.js", "text/javascript; charset=utf-8"]],
+  ["/telegram.js", ["telegram.js", "text/javascript; charset=utf-8"]],
   ["/speed-ui.js", ["speed-ui.js", "text/javascript; charset=utf-8"]],
   ["/game.js", ["game.js", "text/javascript; charset=utf-8"]],
   ["/sw.js", ["sw.js", "text/javascript; charset=utf-8"]],
@@ -983,7 +1080,6 @@ const files = new Map([
 // index.html references every asset as /file?v=<hash>, so a new deploy
 // always changes the URL and phones can never mix old CSS with new JS.
 // ------------------------------------------------------------
-const NO_STORE = new Set(["/socket.io", "/health", "/stats", "/leaderboard"]);
 const assets = new Map();
 let BUILD = "dev";
 
@@ -1046,18 +1142,213 @@ function readProfile(value) {
   };
 }
 
+// ------------------------------------------------------------
+// Telegram configuration (optional). Read lazily so a missing token
+// simply disables Telegram sign-in; guest play is unaffected.
+// ------------------------------------------------------------
+const SESSION_COOKIE = "xo_session";
+
+function telegramConfig() {
+  const token = String(process.env.TELEGRAM_BOT_TOKEN || "").trim();
+  const username = String(process.env.TELEGRAM_BOT_USERNAME || "").trim().replace(/^@/, "");
+  const enabled = Boolean(token && /^[A-Za-z0-9_]{5,32}$/.test(username));
+  return { enabled, token: enabled ? token : "", username: enabled ? username : null };
+}
+
+function publicAccount(account) {
+  return account ? { id: account.id, firstName: account.firstName, username: account.username } : null;
+}
+
+// A verified Telegram session (cookie at handshake, or the signed token the
+// page received from /auth) decides identity; the guest token is ignored.
+function attachSession(socket, token) {
+  const account = Telegram.verifySession(token, telegramConfig().token);
+  if (account) {
+    socket.data.account = account;
+    socket.data.accountId = null;
+  }
+  return account;
+}
+
 function setProfile(socket, value) {
+  if (value && typeof value === "object" && typeof value.session === "string") {
+    attachSession(socket, value.session);
+  }
   const profile = readProfile(value);
   if (!profile) return socket.data.profile;
+
+  const account = socket.data.account;
+  try {
+    if (account) {
+      if (!socket.data.accountId) {
+        socket.data.accountId = Database.linkTelegram(account.id, null, profile).id;
+      }
+      profile.id = socket.data.accountId;
+    } else if (profile.id && !Database.guestUsable(profile.id)) {
+      // This guest token was bound to a Telegram account: it earns nothing now.
+      profile.id = null;
+    }
+  } catch {
+    profile.id = null;
+  }
+
   socket.data.profile = profile;
+  socket.data.trophies = 0;
   if (profile.id) {
     try {
       const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar);
       socket.data.trophies = stored ? stored.trophies : 0;
-      socket.emit("profile", stored || null);
+      socket.emit("profile", stored ? { ...stored, telegram: publicAccount(account) } : null);
     } catch {}
   }
+
+  // Keep an active room in step (e.g. signing in between rounds).
+  const room = rooms.get(socket.data.code);
+  const symbol = socket.data.symbol;
+  if (room && room.players[symbol] === socket.id) {
+    room.profiles[symbol] = profile;
+    room.seats[symbol] = seat(socket);
+  }
   return profile;
+}
+
+// ------------------------------------------------------------
+// HTTP helpers for the auth endpoints
+// ------------------------------------------------------------
+function fromLoopback(req) {
+  const address = req.socket.remoteAddress || "";
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1" || address.startsWith("172.") || address.startsWith("::ffff:172.");
+}
+
+function clientIp(req) {
+  // Trust X-Forwarded-For only from the local reverse proxy / Docker bridge.
+  if (fromLoopback(req)) {
+    const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return req.socket.remoteAddress || "unknown";
+}
+
+function isSecure(req) {
+  if (req.socket.encrypted) return true;
+  if (fromLoopback(req) && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https") return true;
+  const host = String(req.headers.host || "").replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  return !(host === "localhost" || host === "::1" || /^127\./.test(host));
+}
+
+function sessionCookie(req, value, maxAge) {
+  const secure = isSecure(req);
+  return SESSION_COOKIE + "=" + encodeURIComponent(value) +
+    "; Path=/; HttpOnly; Max-Age=" + maxAge +
+    (secure ? "; SameSite=None; Secure" : "; SameSite=Lax");
+}
+
+const authHits = new Map();
+function authAllowed(req) {
+  const now = Date.now();
+  const ip = clientIp(req);
+  const entry = authHits.get(ip);
+  if (!entry || now - entry.start > 60000) {
+    authHits.set(ip, { start: now, count: 1 });
+    if (authHits.size > 5000) {
+      for (const [key, value] of authHits) if (now - value.start > 60000) authHits.delete(key);
+    }
+    return true;
+  }
+  entry.count++;
+  return entry.count <= 20;
+}
+
+function readJson(req, limit = 8192) {
+  return new Promise((resolve, reject) => {
+    const type = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") return reject(Object.assign(new Error("json only"), { status: 415 }));
+    let size = 0;
+    const chunks = [];
+    req.on("data", chunk => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(Object.assign(new Error("too large"), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); }
+      catch { reject(Object.assign(new Error("bad json"), { status: 400 })); }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, body, headers = {}) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers });
+  res.end(JSON.stringify(body));
+}
+
+function sessionFromRequest(req) {
+  return Telegram.verifySession(Telegram.readCookie(req.headers.cookie, SESSION_COOKIE), telegramConfig().token);
+}
+
+async function handleAuth(req, res, pathname) {
+  const config = telegramConfig();
+
+  if (req.method === "GET" && pathname === "/auth/config") {
+    // Never expose the bot token.
+    return sendJson(res, 200, { telegramEnabled: config.enabled, botUsername: config.username });
+  }
+
+  if (req.method === "GET" && pathname === "/auth/me") {
+    return sendJson(res, 200, { telegram: publicAccount(sessionFromRequest(req)) });
+  }
+
+  if (req.method === "POST" && pathname === "/auth/logout") {
+    return sendJson(res, 200, { ok: true }, { "Set-Cookie": sessionCookie(req, "", 0) });
+  }
+
+  const flow = pathname === "/auth/telegram/webapp" ? "webapp" : pathname === "/auth/telegram/widget" ? "widget" : null;
+  if (req.method !== "POST" || !flow) return sendJson(res, 404, { error: "not_found" });
+  if (!config.enabled) return sendJson(res, 404, { error: "telegram_disabled" });
+  if (!authAllowed(req)) return sendJson(res, 429, { error: "slow_down" });
+
+  let body;
+  try {
+    body = await readJson(req);
+  } catch (error) {
+    return sendJson(res, error.status || 400, { error: "bad_request" });
+  }
+
+  const verdict = flow === "webapp"
+    ? Telegram.verifyWebApp(body?.initData, config.token)
+    : Telegram.verifyWidget(body?.user, config.token);
+  if (!verdict.ok) return sendJson(res, 401, { error: verdict.reason });
+
+  // The guest token is only honoured as proof of owning that guest row.
+  const guest = readProfile({ token: body?.guestToken, name: body?.name, avatar: body?.avatar });
+  const name = Ranks.cleanName(body?.name) || Ranks.cleanName(verdict.user.firstName) || "Player";
+  const avatar = Ranks.cleanAvatar(body?.avatar);
+
+  let linked;
+  try {
+    linked = Database.linkTelegram(verdict.user.id, guest?.id || null, {
+      name, avatar, rename: Boolean(Ranks.cleanName(body?.name))
+    });
+  } catch (error) {
+    console.error("Telegram link failed:", error.message);
+    return sendJson(res, 503, { error: "unavailable" });
+  }
+  boardCache = null;
+
+  const session = Telegram.signSession(verdict.user, config.token);
+  return sendJson(res, 200, {
+    ok: true,
+    telegram: publicAccount(verdict.user),
+    session,
+    profile: linked.player,
+    guest: linked.guest,
+    startParam: verdict.startParam || null
+  }, { "Set-Cookie": sessionCookie(req, session, Telegram.SESSION_TTL_SECONDS) });
 }
 
 function seat(socket) {
@@ -1122,6 +1413,13 @@ const server = http.createServer((req, res) => {
 
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+
+  if (pathname.startsWith("/auth/")) {
+    handleAuth(req, res, pathname).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { error: "server_error" });
+    });
+    return;
+  }
 
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405);
@@ -1347,6 +1645,9 @@ function closeRoom(room, reason, leavingId = null) {
 
 io.on("connection", socket => {
   socket.data.code = null;
+  // Telegram session from the HttpOnly cookie, or the signed token in auth.
+  attachSession(socket, Telegram.readCookie(socket.request.headers.cookie, SESSION_COOKIE)) ||
+    attachSession(socket, socket.handshake.auth?.session);
   socket.data.symbol = null;
 
   let requests = 0;
@@ -1634,12 +1935,15 @@ cat > public/index.html <<'HTML'
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="/style.css">
+  <!-- Telegram Mini App SDK: async, never blocks first paint -->
+  <script async id="tgWebAppSdk" src="https://telegram.org/js/telegram-web-app.js"></script>
   <script defer src="/engine.js"></script>
   <script defer src="/socket.io/socket.io.js"></script>
   <script defer src="/speed.js"></script>
   <script defer src="/ranks.js"></script>
   <script defer src="/fx.js"></script>
   <script defer src="/sound.js"></script>
+  <script defer src="/telegram.js"></script>
   <script defer src="/speed-ui.js"></script>
   <script defer src="/game.js"></script>
 </head>
@@ -1688,6 +1992,10 @@ cat > public/index.html <<'HTML'
         <path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>
         <path d="M10.5 12h3v4h-3zM8 17h8v3H8z" fill="currentColor"/>
       </symbol>
+      <symbol id="stg" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="11" fill="#2aabee"/>
+        <path d="M5.6 11.7l10.6-4.3c.5-.2 1 .1.8.9l-1.8 8.5c-.1.6-.5.7-1 .5l-2.8-2.1-1.4 1.3c-.2.2-.3.3-.6.3l.2-2.9 5.2-4.7c.2-.2 0-.3-.3-.1l-6.4 4-2.8-.9c-.6-.2-.6-.6.3-.5z" fill="#fff"/>
+      </symbol>
       <symbol id="sshield" viewBox="0 0 24 24">
         <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11-4.6-1.7-8-6-8-11V5z" fill="currentColor"/>
         <path d="M12 2l8 3v6c0 5-3.4 9.3-8 11z" fill="#000" fill-opacity=".18"/>
@@ -1731,7 +2039,7 @@ cat > public/index.html <<'HTML'
       <button id="profileBar" class="profile-bar" aria-label="Edit your profile">
         <span class="avatar avatar-lg" id="homeAvatar" data-avatar="0" aria-hidden="true">🦊</span>
         <span class="profile-main">
-          <strong id="homeName">Player</strong>
+          <strong><span id="homeName">Player</span><svg class="tg-check" id="homeVerified" viewBox="0 0 24 24" aria-label="Telegram verified" hidden><use href="#stg"/></svg></strong>
           <span class="profile-sub">
             <span class="rank-badge" id="homeRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
             <span class="rank-progress" aria-hidden="true"><i id="homeProgress"></i></span>
@@ -2016,6 +2324,17 @@ cat > public/index.html <<'HTML'
       <div class="field">
         <span>Avatar</span>
         <div class="avatar-grid" id="avatarGrid" role="radiogroup" aria-label="Avatar"></div>
+      </div>
+      <div class="tg-card" id="tgCard" hidden>
+        <div class="tg-verified" id="tgVerified" hidden>
+          <svg aria-hidden="true"><use href="#stg"/></svg>
+          <span><strong>Telegram Verified</strong><small id="tgWho"></small></span>
+          <button type="button" class="chip-btn chip-quiet" id="tgLogout">Sign out</button>
+        </div>
+        <div class="tg-signin" id="tgSignin" hidden>
+          <p>Sign in with Telegram to keep your trophies on every device.</p>
+          <div class="tg-widget" id="tgWidget"></div>
+        </div>
       </div>
       <div class="rank-card">
         <span class="rank-badge rank-badge-lg" id="profileRank" data-tier="bronze"><svg aria-hidden="true"><use href="#sshield"/></svg><span>Bronze</span></span>
@@ -3074,6 +3393,18 @@ svg { display: block; }
 .reward-chip.loss { color: var(--haze); background: rgba(255,255,255,.06); box-shadow: inset 0 0 0 1px var(--line); }
 .sheet.open .reward-chip { animation: badgeIn .6s .35s var(--ease-spring) both; }
 
+/* ---------- Telegram ---------- */
+.tg-check { display: inline-block; width: 16px; height: 16px; margin-left: 6px; vertical-align: 1px; }
+.tg-card { padding: 12px; border-radius: 18px; background: rgba(42,171,238,.08); border: 1px solid rgba(42,171,238,.3); }
+.tg-verified { display: flex; align-items: center; gap: 10px; }
+.tg-verified > svg { width: 30px; height: 30px; flex: none; }
+.tg-verified span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.tg-verified strong { font-size: 15px; color: #7fd4ff; }
+.tg-verified small { font-size: 13px; color: var(--haze); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tg-signin { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+.tg-signin p { font-size: 13px; color: var(--haze); }
+.tg-widget { min-height: 40px; display: grid; place-items: center; }
+
 /* ---------- Short phones ---------- */
 @media (max-height: 700px) {
   .plate { height: 58px; }
@@ -3449,6 +3780,7 @@ cat > public/game.js <<'GAME'
     document.querySelectorAll("[data-theme-pick]").forEach(button =>
       button.setAttribute("aria-checked", String(button.dataset.themePick === id)));
     readPalette();
+    TG.setColors(palette.ink);
   }
 
   document.querySelectorAll("[data-theme-pick]").forEach(button => {
@@ -3505,10 +3837,14 @@ cat > public/game.js <<'GAME'
   let profile = (() => {
     let saved = null;
     try { saved = JSON.parse(store.get("xo-profile") || "null"); } catch {}
+    const savedName = Ranks.cleanName(saved?.name);
+    const generated = new RegExp("^(" + NICKS.join("|") + ")\\d{2}$");
     const value = {
-      name: Ranks.cleanName(saved?.name) || NICKS[Math.floor(Math.random() * NICKS.length)] + Math.floor(10 + Math.random() * 90),
+      name: savedName || NICKS[Math.floor(Math.random() * NICKS.length)] + Math.floor(10 + Math.random() * 90),
       avatar: Ranks.cleanAvatar(saved?.avatar ?? Math.floor(Math.random() * Ranks.AVATARS.length)),
-      token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken()
+      token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken(),
+      // Whether the player picked this name (a Telegram first name never overrides it).
+      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName))
     };
     store.set("xo-profile", JSON.stringify(value));
     return value;
@@ -3519,7 +3855,9 @@ cat > public/game.js <<'GAME'
   })() || { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
 
   function profilePayload() {
-    return { token: profile.token, name: profile.name, avatar: profile.avatar };
+    const payload = { token: profile.token, name: profile.name, avatar: profile.avatar };
+    if (TG.session) payload.session = TG.session;
+    return payload;
   }
 
   function setAvatar(el, avatar) {
@@ -4005,6 +4343,7 @@ cat > public/game.js <<'GAME'
     $("scoreO").textContent = "0";
     closeSheet(true);
     showScreen("match");
+    TG.backButton(true, () => $("back").onclick());
   }
 
   // ------------------------------------------------------------
@@ -4266,6 +4605,7 @@ cat > public/game.js <<'GAME'
     $("winLineGlow").classList.remove("show");
     $("cardO").classList.remove("thinking");
     showScreen("home");
+    TG.backButton(false);
     $("joinForm").hidden = true;
     $("joinToggle").setAttribute("aria-expanded", "false");
     message(text);
@@ -4407,13 +4747,15 @@ cat > public/game.js <<'GAME'
   // Invite link and copy code
   $("invite").onclick = async () => {
     if (!roomCode || quickRoom) return;
-    const url = new URL("/", location.origin);
-    url.searchParams.set("room", roomCode);
+    // Inside Telegram: a t.me/<bot>?startapp=room_<CODE> link via the native share sheet.
+    const link = TG.inviteLink(roomCode);
+    const text = "Play me in XO Arena. Room " + roomCode;
+    if (TG.isMiniApp && TG.share(link, text)) return;
     try {
       if (navigator.share) {
-        await navigator.share({ title: "XO Arena", text: "Play me in XO Arena. Room " + roomCode, url: url.toString() });
+        await navigator.share({ title: "XO Arena", text, url: link });
       } else if (navigator.clipboard) {
-        await navigator.clipboard.writeText(url.toString());
+        await navigator.clipboard.writeText(link);
         message("Invite link copied");
       } else {
         message("Room code: " + roomCode);
@@ -4595,7 +4937,9 @@ cat > public/game.js <<'GAME'
 
   $("profileBar").onclick = () => {
     fillProfile();
+    refreshTelegram();
     openModal($("profileModal"));
+    if (!$("tgSignin").hidden) TG.mountWidget($("tgWidget"), signInWithWidget);
   };
 
   $("profileSave").onclick = () => {
@@ -4605,7 +4949,7 @@ cat > public/game.js <<'GAME'
       $("nameInput").focus();
       return;
     }
-    profile = { ...profile, name, avatar: draftAvatar };
+    profile = { ...profile, name, avatar: draftAvatar, custom: true };
     store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     if (socket?.connected) socket.emit("hello", profilePayload());
@@ -4717,9 +5061,495 @@ cat > public/game.js <<'GAME'
     });
   }
 
+  // ------------------------------------------------------------
+  // Telegram: Mini App auto sign-in, browser Login Widget, deep links
+  // ------------------------------------------------------------
+  let pendingRoom = null;
+
+  // Proof that this device owns its guest progress, so the server can fold
+  // it into the Telegram account. A chosen nickname travels too.
+  function guestProof() {
+    return { guestToken: profile.token, name: profile.custom ? profile.name : "", avatar: profile.avatar };
+  }
+
+  function refreshTelegram() {
+    const account = TG.account;
+    const canSignIn = TG.config.telegramEnabled && !TG.isMiniApp && !account;
+    $("homeVerified").hidden = !account;
+    $("tgCard").hidden = !account && !canSignIn;
+    $("tgVerified").hidden = !account;
+    $("tgWho").textContent = account ? (account.username ? "@" + account.username : account.firstName) : "";
+    $("tgLogout").hidden = TG.isMiniApp;
+    $("tgSignin").hidden = !canSignIn;
+  }
+  TG.onChange(refreshTelegram);
+
+  function signedIn(data) {
+    // The server bound or merged this guest: start a fresh guest identity.
+    if (data.guest === "bound" || data.guest === "merged") profile.token = randomToken();
+    const first = Ranks.cleanName(data.telegram?.firstName || "");
+    if (!profile.custom && first) profile.name = first;
+    store.set("xo-profile", JSON.stringify(profile));
+    if (data.profile) setStats(data.profile);
+    updateHome();
+    refreshTelegram();
+    if (socket?.connected) socket.emit("hello", profilePayload());
+    if (data.guest === "merged") message("Guest progress added to your Telegram account");
+  }
+
+  function signInWithWidget(user) {
+    TG.authWidget(user, guestProof())
+      .then(data => {
+        signedIn(data);
+        fillProfile();
+        message("Signed in with Telegram");
+        haptic(HAPTIC.win);
+      })
+      .catch(() => message("Telegram sign-in failed. Please try again."));
+  }
+
+  $("tgLogout").onclick = async () => {
+    await TG.logout();
+    stats = { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
+    store.set("xo-stats", JSON.stringify(stats));
+    updateHome();
+    fillProfile();
+    // Reconnect so the server forgets the Telegram session on this socket.
+    if (socket && mode === "home") {
+      socket.disconnect();
+      socket.connect();
+    }
+    message("Signed out of Telegram");
+  };
+
+  function joinPendingRoom() {
+    if (!pendingRoom || mode !== "home" || joining) return;
+    if (!socket?.connected) {
+      socket?.once("connect", () => setTimeout(joinPendingRoom, 50));
+      return;
+    }
+    const code = pendingRoom;
+    pendingRoom = null;
+    requestRoom("join", { code, profile: profilePayload() });
+  }
+
+  async function initTelegram() {
+    const [, sdk] = await Promise.all([TG.loadConfig(), TG.whenSdk()]);
+    if (sdk && TG.boot()) {
+      TG.setColors(palette.ink);
+      try {
+        const data = await TG.authWebApp(guestProof());
+        signedIn(data);
+        // start_param comes back from the server, read from verified initData.
+        if (data.startParam) {
+          pendingRoom = data.startParam.slice(5);
+          joinPendingRoom();
+        }
+      } catch {
+        message("Telegram sign-in failed. Playing as a guest.");
+      }
+    } else {
+      await TG.loadMe();
+    }
+    refreshTelegram();
+  }
+  initTelegram();
+
   updateNetwork();
 })();
 GAME
+
+cat > public/telegram.js <<'TELEGRAM_JS'
+(() => {
+  "use strict";
+
+  // Telegram Mini App + Login Widget glue. The server verifies every
+  // identity; this file only forwards the raw signed data (never
+  // initDataUnsafe) and keeps the returned session token in memory.
+
+  const hinted = /tgWebApp/.test(location.hash) || /tgWebApp/.test(location.search);
+  let config = { telegramEnabled: false, botUsername: null };
+  let account = null;
+  let session = null;
+  const listeners = new Set();
+
+  function webApp() {
+    const app = window.Telegram?.WebApp;
+    return app && typeof app.initData === "string" && app.initData ? app : null;
+  }
+
+  // telegram-web-app.js loads async; inside Telegram, wait for it briefly.
+  function whenSdk(timeout = 4000) {
+    if (window.Telegram?.WebApp || !hinted) return Promise.resolve(window.Telegram?.WebApp || null);
+    return new Promise(resolve => {
+      const script = document.getElementById("tgWebAppSdk");
+      const done = () => resolve(window.Telegram?.WebApp || null);
+      if (!script) return done();
+      script.addEventListener("load", done, { once: true });
+      script.addEventListener("error", done, { once: true });
+      setTimeout(done, timeout);
+    });
+  }
+
+  function emit() {
+    for (const listener of listeners) {
+      try { listener(account); } catch {}
+    }
+  }
+
+  async function post(path, body) {
+    const response = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || "auth_failed");
+    return data;
+  }
+
+  function accept(data) {
+    account = data.telegram || null;
+    session = data.session || null;
+    emit();
+    return data;
+  }
+
+  async function loadConfig() {
+    if (location.protocol === "file:") return config;
+    try {
+      const response = await fetch("/auth/config", { cache: "no-store", credentials: "same-origin" });
+      if (response.ok) config = await response.json();
+    } catch {}
+    return config;
+  }
+
+  // Browser reload with a valid HttpOnly cookie: ask who we are.
+  async function loadMe() {
+    if (location.protocol === "file:") return null;
+    try {
+      const response = await fetch("/auth/me", { cache: "no-store", credentials: "same-origin" });
+      const data = await response.json();
+      if (data.telegram) {
+        account = data.telegram;
+        emit();
+      }
+    } catch {}
+    return account;
+  }
+
+  function authWebApp(guest) {
+    const app = webApp();
+    if (!app) return Promise.reject(new Error("not_mini_app"));
+    return post("/auth/telegram/webapp", { initData: app.initData, ...guest }).then(accept);
+  }
+
+  function authWidget(user, guest) {
+    return post("/auth/telegram/widget", { user, ...guest }).then(accept);
+  }
+
+  async function logout() {
+    try { await fetch("/auth/logout", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch {}
+    account = null;
+    session = null;
+    emit();
+  }
+
+  // Official Login Widget, injected on demand into `container`.
+  function mountWidget(container, onUser) {
+    if (!config.telegramEnabled || !config.botUsername || webApp()) return false;
+    if (container.querySelector("script, iframe")) return true;
+    window.XOTelegramAuth = user => onUser(user);
+    const script = document.createElement("script");
+    script.async = true;
+    script.src = "https://telegram.org/js/telegram-widget.js?22";
+    script.setAttribute("data-telegram-login", config.botUsername);
+    script.setAttribute("data-size", "large");
+    script.setAttribute("data-radius", "14");
+    script.setAttribute("data-userpic", "false");
+    script.setAttribute("data-onauth", "XOTelegramAuth(user)");
+    container.appendChild(script);
+    return true;
+  }
+
+  // ---------- Mini App chrome ----------
+  function supports(version) {
+    const app = webApp();
+    try { return Boolean(app?.isVersionAtLeast?.(version)); } catch { return false; }
+  }
+
+  function setColors(color) {
+    const app = webApp();
+    if (!app || !/^#[0-9a-f]{6}$/i.test(color || "")) return;
+    try {
+      if (supports("6.9")) {
+        app.setHeaderColor(color);
+        app.setBackgroundColor(color);
+      }
+      if (supports("7.10") && typeof app.setBottomBarColor === "function") app.setBottomBarColor(color);
+    } catch {}
+  }
+
+  function haptic(kind) {
+    const feedback = webApp()?.HapticFeedback;
+    if (!feedback || !supports("6.1")) return false;
+    try {
+      if (kind === "success" || kind === "error" || kind === "warning") feedback.notificationOccurred(kind);
+      else if (kind === "select") feedback.selectionChanged();
+      else feedback.impactOccurred(kind || "light");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function backButton(show, handler) {
+    const button = webApp()?.BackButton;
+    if (!button || !supports("6.1")) return;
+    try {
+      button.offClick(backButton.handler || (() => {}));
+      if (show) {
+        backButton.handler = handler;
+        button.onClick(handler);
+        button.show();
+      } else {
+        button.hide();
+      }
+    } catch {}
+  }
+
+  function inviteLink(code) {
+    if (webApp() && config.botUsername) {
+      return "https://t.me/" + config.botUsername + "?startapp=room_" + code;
+    }
+    const url = new URL("/", location.origin);
+    url.searchParams.set("room", code);
+    return url.toString();
+  }
+
+  // Inside Telegram, open the native share sheet.
+  function share(link, text) {
+    const app = webApp();
+    if (!app) return false;
+    try {
+      app.openTelegramLink("https://t.me/share/url?url=" + encodeURIComponent(link) + "&text=" + encodeURIComponent(text));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function boot() {
+    const app = webApp();
+    if (!app) return false;
+    try {
+      app.ready();
+      app.expand();
+      if (supports("7.7") && typeof app.disableVerticalSwipes === "function") app.disableVerticalSwipes();
+    } catch {}
+    document.documentElement.classList.add("tg-mini-app");
+    return true;
+  }
+
+  window.TG = {
+    whenSdk,
+    boot,
+    loadConfig,
+    loadMe,
+    authWebApp,
+    authWidget,
+    logout,
+    mountWidget,
+    setColors,
+    haptic,
+    backButton,
+    inviteLink,
+    share,
+    onChange(listener) { listeners.add(listener); },
+    get isMiniApp() { return Boolean(webApp()); },
+    get config() { return config; },
+    get account() { return account; },
+    get session() { return session; }
+  };
+})();
+TELEGRAM_JS
+
+cat > telegram-auth.js <<'TELEGRAM_AUTH_JS'
+"use strict";
+
+// Telegram identity verification and signed sessions.
+// Identity is trusted ONLY after the HMAC is verified here, on the server.
+// Nothing from initDataUnsafe, query strings or separate client fields is
+// ever believed. All functions are pure: the bot token is passed in.
+
+const crypto = require("node:crypto");
+
+const MAX_AGE_SECONDS = 24 * 60 * 60;
+const FUTURE_SKEW_SECONDS = 300;
+const SESSION_TTL_SECONDS = 180 * 24 * 60 * 60;
+const MAX_INIT_DATA = 4096;
+
+function hmac(key, data) {
+  return crypto.createHmac("sha256", key).update(data).digest();
+}
+
+function safeEqualHex(expectedBuffer, providedHex) {
+  if (typeof providedHex !== "string" || !/^[a-f0-9]{64}$/i.test(providedHex)) return false;
+  const provided = Buffer.from(providedHex, "hex");
+  return provided.length === expectedBuffer.length && crypto.timingSafeEqual(provided, expectedBuffer);
+}
+
+function freshness(authDate, now, maxAge) {
+  const value = Number(authDate);
+  if (!Number.isSafeInteger(value) || value <= 0) return "bad_auth_date";
+  const nowSeconds = Math.floor(now / 1000);
+  if (value > nowSeconds + FUTURE_SKEW_SECONDS) return "auth_date_in_future";
+  if (nowSeconds - value > maxAge) return "expired";
+  return null;
+}
+
+function cleanUser(user) {
+  if (!user || typeof user !== "object") return null;
+  const id = Number(user.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  const text = (value, max) => typeof value === "string" ? value.slice(0, max) : null;
+  return {
+    id: String(id),
+    firstName: text(user.first_name, 64) || "",
+    lastName: text(user.last_name, 64),
+    username: typeof user.username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(user.username) ? user.username : null
+  };
+}
+
+// Mini App: data_check_string = every field except `hash`, sorted, "k=v" joined by "\n".
+// secret_key = HMAC_SHA256(key = "WebAppData", msg = bot_token)
+// hash       = hex(HMAC_SHA256(key = secret_key, msg = data_check_string))
+function verifyWebApp(initData, botToken, { now = Date.now(), maxAge = MAX_AGE_SECONDS } = {}) {
+  if (!botToken) return { ok: false, reason: "disabled" };
+  if (typeof initData !== "string" || !initData || initData.length > MAX_INIT_DATA) {
+    return { ok: false, reason: "bad_init_data" };
+  }
+
+  const fields = new Map();
+  for (const [key, value] of new URLSearchParams(initData)) {
+    if (fields.has(key)) return { ok: false, reason: "duplicate_field" };
+    fields.set(key, value);
+  }
+  const hash = fields.get("hash");
+  fields.delete("hash");
+
+  const checkString = [...fields.keys()].sort().map(key => key + "=" + fields.get(key)).join("\n");
+  const secret = hmac("WebAppData", botToken);
+  if (!safeEqualHex(hmac(secret, checkString), hash)) return { ok: false, reason: "bad_hash" };
+
+  const stale = freshness(fields.get("auth_date"), now, maxAge);
+  if (stale) return { ok: false, reason: stale };
+
+  let user = null;
+  try { user = cleanUser(JSON.parse(fields.get("user") || "null")); } catch {}
+  if (!user) return { ok: false, reason: "no_user" };
+
+  // The launch parameter is attacker-written: accept only the room format.
+  const start = fields.get("start_param") || "";
+  const startParam = /^room_[A-F0-9]{8}$/i.test(start) ? "room_" + start.slice(5).toUpperCase() : null;
+
+  return { ok: true, user, authDate: Number(fields.get("auth_date")), startParam };
+}
+
+// Login Widget: same data_check_string rule, but secret_key = SHA256(bot_token).
+function verifyWidget(payload, botToken, { now = Date.now(), maxAge = MAX_AGE_SECONDS } = {}) {
+  if (!botToken) return { ok: false, reason: "disabled" };
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return { ok: false, reason: "bad_payload" };
+
+  const fields = new Map();
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === "hash") continue;
+    if (!/^[a-z_]{1,32}$/.test(key)) return { ok: false, reason: "bad_payload" };
+    if (typeof value !== "string" && typeof value !== "number") return { ok: false, reason: "bad_payload" };
+    const text = String(value);
+    if (text.length > 512) return { ok: false, reason: "bad_payload" };
+    fields.set(key, text);
+  }
+  if (fields.size > 16) return { ok: false, reason: "bad_payload" };
+
+  const checkString = [...fields.keys()].sort().map(key => key + "=" + fields.get(key)).join("\n");
+  const secret = crypto.createHash("sha256").update(botToken).digest();
+  if (!safeEqualHex(hmac(secret, checkString), payload.hash)) return { ok: false, reason: "bad_hash" };
+
+  const stale = freshness(fields.get("auth_date"), now, maxAge);
+  if (stale) return { ok: false, reason: stale };
+
+  const user = cleanUser({
+    id: fields.get("id"),
+    first_name: fields.get("first_name"),
+    last_name: fields.get("last_name"),
+    username: fields.get("username")
+  });
+  if (!user) return { ok: false, reason: "no_user" };
+  return { ok: true, user, authDate: Number(fields.get("auth_date")) };
+}
+
+// ------------------------------------------------------------
+// Sessions: base64url(JSON payload) + "." + base64url(HMAC)
+// The key is derived from the bot token, so rotating the token in
+// BotFather also revokes every session.
+// ------------------------------------------------------------
+function sessionKey(botToken) {
+  return hmac("xo-arena-session-v1", botToken);
+}
+
+function signSession(user, botToken, { now = Date.now(), ttl = SESSION_TTL_SECONDS } = {}) {
+  const issued = Math.floor(now / 1000);
+  const body = Buffer.from(JSON.stringify({
+    v: 1,
+    tid: user.id,
+    fn: (user.firstName || "").slice(0, 64),
+    un: user.username || null,
+    iat: issued,
+    exp: issued + ttl
+  })).toString("base64url");
+  return body + "." + hmac(sessionKey(botToken), body).toString("base64url");
+}
+
+function verifySession(token, botToken, { now = Date.now() } = {}) {
+  if (!botToken || typeof token !== "string" || token.length > 1024) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  // Compare the canonical base64url text, so no alternate spelling of the
+  // same signature bytes (unused trailing bits) is ever accepted.
+  const expected = Buffer.from(hmac(sessionKey(botToken), parts[0]).toString("base64url"));
+  const provided = Buffer.from(parts[1]);
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) return null;
+  let data;
+  try { data = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")); } catch { return null; }
+  if (!data || data.v !== 1 || !/^\d{1,20}$/.test(String(data.tid))) return null;
+  if (!Number.isSafeInteger(data.exp) || data.exp < Math.floor(now / 1000)) return null;
+  return { id: String(data.tid), firstName: data.fn || "", username: data.un || null };
+}
+
+function readCookie(header, name) {
+  if (typeof header !== "string") return null;
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() === name) {
+      try { return decodeURIComponent(part.slice(index + 1).trim()); } catch { return null; }
+    }
+  }
+  return null;
+}
+
+module.exports = {
+  MAX_AGE_SECONDS,
+  SESSION_TTL_SECONDS,
+  verifyWebApp,
+  verifyWidget,
+  signSession,
+  verifySession,
+  readCookie
+};
+TELEGRAM_AUTH_JS
 
 cat > public/ranks.js <<'RANKS_JS'
 (function(root, factory) {
@@ -5163,8 +5993,18 @@ cat > public/sound.js <<'SOUND_JS'
   };
 
   // Safe haptics: feature-checked, swallowed errors, off when muted.
+  // Inside Telegram the native HapticFeedback API is used instead.
+  function hapticKind(pattern) {
+    if (pattern === HAPTIC.win) return "success";
+    if (pattern === HAPTIC.lose) return "error";
+    if (pattern === HAPTIC.warn) return "warning";
+    if (typeof pattern === "number") return pattern <= 6 ? "select" : "light";
+    return "medium";
+  }
+
   function haptic(pattern) {
     if (!enabled) return;
+    if (window.TG && window.TG.haptic(hapticKind(pattern))) return;
     try {
       if (typeof navigator.vibrate === "function") navigator.vibrate(pattern);
     } catch {}
@@ -5210,7 +6050,7 @@ cat > public/sw.js <<'SW_JS'
 const BUILD = "__BUILD__";
 const CACHE = "xo-arena-" + BUILD;
 const PRECACHE = "__PRECACHE__";
-const BYPASS = ["/socket.io", "/health", "/stats", "/leaderboard"];
+const BYPASS = ["/socket.io", "/health", "/stats", "/leaderboard", "/auth"];
 
 self.addEventListener("install", event => {
   event.waitUntil(
@@ -6551,6 +7391,7 @@ const { after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
+const crypto = require("node:crypto");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { io: connect } = require("socket.io-client");
@@ -6559,6 +7400,7 @@ const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
 const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
+const Telegram = require("./telegram-auth.js");
 const { server, io } = require("./server.js");
 
 test("Initial board is empty", () => {
@@ -6941,6 +7783,7 @@ test("Required frontend assets exist", () => {
     "public/ranks.js",
     "public/fx.js",
     "public/sound.js",
+    "public/telegram.js",
     "public/speed-ui.js",
     "public/sw.js",
     "node_modules/lottie-web/build/player/lottie_light.min.js"
@@ -7203,6 +8046,312 @@ test("Assets are cache-busted, versioned and served with the right headers", asy
   }
   assert.equal((await fetch(base + "/nope.js")).status, 404);
 });
+
+// ------------------------------------------------------------
+// Telegram authentication
+// ------------------------------------------------------------
+// Independent signers written straight from Telegram's documentation, so the
+// server's verifier is never checked against itself.
+const BOT_TOKEN = "123456789:AAFakeTestTokenForXoArena_0123456789";
+const BOT_NAME = "XoArenaTestBot";
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+function signInitData(fields, token = BOT_TOKEN) {
+  const params = new URLSearchParams(fields);
+  const check = [...params.keys()].sort().map(k => k + "=" + params.get(k)).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(token).digest();
+  params.set("hash", crypto.createHmac("sha256", secret).update(check).digest("hex"));
+  return params.toString();
+}
+
+function signWidget(user, token = BOT_TOKEN) {
+  const check = Object.keys(user).sort().map(k => k + "=" + user[k]).join("\n");
+  const secret = crypto.createHash("sha256").update(token).digest();
+  return { ...user, hash: crypto.createHmac("sha256", secret).update(check).digest("hex") };
+}
+
+function miniAppData(id, extra = {}) {
+  return signInitData({
+    query_id: "AAHdF6IQAAAAAN0XohDhrOrc",
+    user: JSON.stringify({ id, first_name: "Tele" + id, username: "tele_" + id, language_code: "en" }),
+    auth_date: String(nowSeconds()),
+    ...extra
+  }, extra.__token || BOT_TOKEN);
+}
+
+test("Telegram Mini App initData: valid HMAC accepted, tampering rejected", () => {
+  const data = miniAppData(4242, { start_param: "room_abcdef12" });
+  const ok = Telegram.verifyWebApp(data, BOT_TOKEN);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.user, { id: "4242", firstName: "Tele4242", lastName: null, username: "tele_4242" });
+  assert.equal(ok.startParam, "room_ABCDEF12", "room deep link read from verified initData");
+
+  // Change the user after signing: the HMAC no longer matches.
+  const tampered = new URLSearchParams(data);
+  tampered.set("user", JSON.stringify({ id: 1, first_name: "Admin" }));
+  assert.equal(Telegram.verifyWebApp(tampered.toString(), BOT_TOKEN).reason, "bad_hash");
+
+  const badHash = new URLSearchParams(data);
+  badHash.set("hash", "0".repeat(64));
+  assert.equal(Telegram.verifyWebApp(badHash.toString(), BOT_TOKEN).reason, "bad_hash");
+
+  const noHash = new URLSearchParams(data);
+  noHash.delete("hash");
+  assert.equal(Telegram.verifyWebApp(noHash.toString(), BOT_TOKEN).ok, false);
+
+  assert.equal(Telegram.verifyWebApp(data, "999:another-bot").reason, "bad_hash", "other bot's token");
+  assert.equal(Telegram.verifyWebApp(data + "&auth_date=1", BOT_TOKEN).reason, "duplicate_field");
+  assert.equal(Telegram.verifyWebApp(data, "").reason, "disabled");
+  assert.equal(Telegram.verifyWebApp("x".repeat(5000), BOT_TOKEN).ok, false);
+
+  const junkParam = Telegram.verifyWebApp(miniAppData(5, { start_param: "room_../../x" }), BOT_TOKEN);
+  assert.equal(junkParam.ok, true);
+  assert.equal(junkParam.startParam, null, "unknown launch parameters are ignored");
+});
+
+test("Telegram Mini App initData: stale and future auth_date rejected", () => {
+  const old = miniAppData(7, { auth_date: String(nowSeconds() - 24 * 3600 - 5) });
+  assert.equal(Telegram.verifyWebApp(old, BOT_TOKEN).reason, "expired");
+  const almost = miniAppData(7, { auth_date: String(nowSeconds() - 24 * 3600 + 60) });
+  assert.equal(Telegram.verifyWebApp(almost, BOT_TOKEN).ok, true);
+  const future = miniAppData(7, { auth_date: String(nowSeconds() + 3600) });
+  assert.equal(Telegram.verifyWebApp(future, BOT_TOKEN).reason, "auth_date_in_future");
+});
+
+test("Telegram Login Widget: valid HMAC accepted, tampered and expired rejected", () => {
+  const user = signWidget({ id: 9001, first_name: "Wid", username: "wid_get", photo_url: "https://t.me/i/userpic/320/x.jpg", auth_date: nowSeconds() });
+  const ok = Telegram.verifyWidget(user, BOT_TOKEN);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.user.id, "9001");
+
+  assert.equal(Telegram.verifyWidget({ ...user, id: 1 }, BOT_TOKEN).reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget({ ...user, hash: "f".repeat(64) }, BOT_TOKEN).reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget(user, "999:another-bot").reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget({ ...user, extra: { nested: true } }, BOT_TOKEN).ok, false);
+
+  // The Mini App key and the widget key differ: one flow's data never passes the other.
+  const webAppStyle = signInitData({ id: "9001", first_name: "Wid", auth_date: String(nowSeconds()) });
+  assert.equal(Telegram.verifyWidget(Object.fromEntries(new URLSearchParams(webAppStyle)), BOT_TOKEN).reason, "bad_hash");
+
+  const expired = signWidget({ id: 9001, first_name: "Wid", auth_date: nowSeconds() - 2 * 24 * 3600 });
+  assert.equal(Telegram.verifyWidget(expired, BOT_TOKEN).reason, "expired");
+});
+
+test("Telegram sessions are signed, expire, and are bound to the bot token", () => {
+  const token = Telegram.signSession({ id: "777", firstName: "Sev", username: "sev" }, BOT_TOKEN);
+  assert.deepEqual(Telegram.verifySession(token, BOT_TOKEN), { id: "777", firstName: "Sev", username: "sev" });
+
+  const [body, mac] = token.split(".");
+  const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body, "base64url")), tid: "1" })).toString("base64url");
+  assert.equal(Telegram.verifySession(forged + "." + mac, BOT_TOKEN), null, "edited payload");
+  const last = mac.slice(-1);
+  const respelled = mac.slice(0, -1) + (last === "A" ? "B" : last === "B" ? "A" : last === "Q" ? "R" : "Q");
+  assert.equal(Telegram.verifySession(body + "." + respelled, BOT_TOKEN), null, "non-canonical signature text");
+  assert.equal(Telegram.verifySession(token, "999:another-bot"), null, "rotated bot token revokes sessions");
+  assert.equal(Telegram.verifySession(token, ""), null);
+  assert.equal(Telegram.verifySession("garbage", BOT_TOKEN), null);
+  const expired = Telegram.signSession({ id: "777" }, BOT_TOKEN, { now: Date.now() - 200 * 86400 * 1000 });
+  assert.equal(Telegram.verifySession(expired, BOT_TOKEN), null);
+  assert.equal(Telegram.readCookie("a=1; xo_session=abc%2E; b=2", "xo_session"), "abc.");
+});
+
+test("Telegram linking binds or merges guest progress and never steals another account's", () => {
+  const guest = id => ({ id, name: "G", avatar: 0 });
+  const g1 = "1a".repeat(32);
+  const g2 = "2b".repeat(32);
+  const opponent = "3c".repeat(32);
+  Database.record("link-1", finishedGame("X"), { X: guest(g1), O: guest(opponent) });
+  Database.record("link-2", finishedGame("X"), { X: guest(g2), O: guest(opponent) });
+
+  const bound = Database.linkTelegram("5001", g1, { name: "Tg", avatar: 1 });
+  assert.equal(bound.guest, "bound");
+  assert.equal(bound.id, g1, "first guest row becomes the account");
+  assert.equal(bound.player.trophies, 30);
+  assert.equal(bound.player.verified, true);
+  assert.equal(Database.guestUsable(g1), false, "bound guest token no longer earns");
+
+  const merged = Database.linkTelegram("5001", g2, { name: "Tg", avatar: 1 });
+  assert.equal(merged.guest, "merged");
+  assert.equal(merged.player.trophies, 60);
+  assert.equal(merged.player.wins, 2);
+  assert.equal(Database.getPlayer(g2), null, "merged guest row is consumed");
+
+  const again = Database.linkTelegram("5001", g2, { name: "Tg", avatar: 1 });
+  assert.equal(again.player.trophies, 60, "merging twice adds nothing");
+
+  const thief = Database.linkTelegram("5002", g1, { name: "Thief", avatar: 2 });
+  assert.equal(thief.guest, "skipped");
+  assert.equal(thief.player.trophies, 0, "another Telegram account cannot claim bound trophies");
+  assert.equal(Database.getPlayer(g1).trophies, 60);
+
+  assert.throws(() => Database.linkTelegram("not-a-number", null, { name: "x", avatar: 0 }));
+});
+
+async function withTelegram(fn) {
+  const before = [process.env.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_BOT_USERNAME];
+  process.env.TELEGRAM_BOT_TOKEN = BOT_TOKEN;
+  process.env.TELEGRAM_BOT_USERNAME = BOT_NAME;
+  try {
+    return await fn();
+  } finally {
+    if (before[0] === undefined) delete process.env.TELEGRAM_BOT_TOKEN; else process.env.TELEGRAM_BOT_TOKEN = before[0];
+    if (before[1] === undefined) delete process.env.TELEGRAM_BOT_USERNAME; else process.env.TELEGRAM_BOT_USERNAME = before[1];
+  }
+}
+
+function postJson(base, path, body, headers = {}) {
+  return fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body)
+  });
+}
+
+test("Auth endpoints stay off without credentials and never leak the token", async () => {
+  const base = await start();
+  delete process.env.TELEGRAM_BOT_TOKEN;
+  delete process.env.TELEGRAM_BOT_USERNAME;
+  assert.deepEqual(await (await fetch(base + "/auth/config")).json(), { telegramEnabled: false, botUsername: null });
+  assert.equal((await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(1) })).status, 404);
+
+  await withTelegram(async () => {
+    const response = await fetch(base + "/auth/config");
+    const text = await response.text();
+    assert.deepEqual(JSON.parse(text), { telegramEnabled: true, botUsername: BOT_NAME });
+    assert.ok(!text.includes(BOT_TOKEN) && !text.includes("AAFake"), "bot token never exposed");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+
+    const formPost = await fetch(base + "/auth/telegram/webapp", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "initData=" + encodeURIComponent(miniAppData(1))
+    });
+    assert.equal(formPost.status, 415, "only JSON bodies (no simple cross-site form posts)");
+
+    const tampered = new URLSearchParams(miniAppData(1));
+    tampered.set("user", JSON.stringify({ id: 2, first_name: "Eve" }));
+    const bad = await postJson(base, "/auth/telegram/webapp", { initData: tampered.toString() });
+    assert.equal(bad.status, 401);
+    assert.equal(bad.headers.get("set-cookie"), null);
+
+    const stale = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(1, { auth_date: String(nowSeconds() - 90000) }) });
+    assert.equal(stale.status, 401);
+    assert.equal((await stale.json()).error, "expired");
+
+    const widgetBad = await postJson(base, "/auth/telegram/widget", { user: { ...signWidget({ id: 3, first_name: "W", auth_date: nowSeconds() }), id: 4 } });
+    assert.equal(widgetBad.status, 401);
+
+    const proxied = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(31) }, { "X-Forwarded-Proto": "https" });
+    assert.equal(proxied.status, 200);
+    assert.match(proxied.headers.get("set-cookie"), /HttpOnly; Max-Age=\d+; SameSite=None; Secure/);
+  });
+});
+
+async function socketWithCookie(base, cookie) {
+  const socket = connect(base, { autoConnect: false, reconnection: false, extraHeaders: cookie ? { cookie } : {} });
+  const connected = waitFor(socket, "connect");
+  socket.connect();
+  await connected;
+  return socket;
+}
+
+async function playWin(winner, loser, winnerProfile, loserProfile) {
+  const assigned = waitFor(winner, "assigned");
+  winner.emit("create", { profile: winnerProfile });
+  const { code } = await assigned;
+  const ready = waitFor(winner, "state", s => s.ready);
+  loser.emit("join", { code, profile: loserProfile });
+  const state = await ready;
+  await sleep(state.graceMs + 60);
+  for (const [player, index] of [[winner, 0], [loser, 3], [winner, 1], [loser, 4]]) {
+    assert.equal(await sendMove(player, code, 1, index), true);
+  }
+  const reward = waitFor(winner, "reward");
+  assert.equal(await sendMove(winner, code, 1, 2), true);
+  const result = await reward;
+  const closed = waitFor(loser, "closed");
+  winner.emit("leave");
+  await closed;
+  return result;
+}
+
+test("Same Telegram account keeps its trophies across devices", async t => {
+  const base = await start();
+  await withTelegram(async () => {
+    const tid = 880088;
+    const guestA = "a1".repeat(24);
+    const guestB = "b2".repeat(24);
+    const rival = "c3".repeat(24);
+    const sockets = [];
+    t.after(() => sockets.forEach(s => s.disconnect()));
+    const open = async cookie => { const s = await socketWithCookie(base, cookie); sockets.push(s); return s; };
+
+    // Device A plays as a guest and wins, then signs in inside Telegram.
+    const deviceA = await open();
+    const rivalSocket = await open();
+    const first = await playWin(deviceA, rivalSocket,
+      { token: guestA, name: "Dev A", avatar: 1 }, { token: rival, name: "Rival", avatar: 2 });
+    assert.equal(first.profile.trophies, 30);
+
+    const loginA = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(tid), guestToken: guestA, name: "" });
+    assert.equal(loginA.status, 200);
+    const dataA = await loginA.json();
+    assert.equal(dataA.guest, "bound");
+    assert.equal(dataA.profile.trophies, 30);
+    assert.equal(dataA.profile.name, "Tele" + tid, "Telegram first name fills an unset nickname");
+    assert.equal(dataA.telegram.id, String(tid));
+    assert.match(loginA.headers.get("set-cookie"), /^xo_session=[^;]+; Path=\/; HttpOnly; Max-Age=\d+; SameSite=Lax$/);
+
+    // Device B: another guest with its own win signs in with the Login Widget.
+    const deviceB = await open();
+    await playWin(deviceB, rivalSocket, { token: guestB, name: "Dev B", avatar: 3 }, { token: rival, name: "Rival", avatar: 2 });
+    const loginB = await postJson(base, "/auth/telegram/widget", {
+      user: signWidget({ id: tid, first_name: "Tele" + tid, auth_date: nowSeconds() }),
+      guestToken: guestB
+    });
+    const dataB = await loginB.json();
+    assert.equal(dataB.guest, "merged");
+    assert.equal(dataB.profile.trophies, 60);
+
+    // Device C: a brand-new browser (fresh guest token) with only the session cookie.
+    const cookie = loginB.headers.get("set-cookie").split(";")[0];
+    assert.equal((await (await fetch(base + "/auth/me", { headers: { cookie } })).json()).telegram.id, String(tid));
+    const deviceC = await open(cookie);
+    const profile = waitFor(deviceC, "profile");
+    deviceC.emit("hello", { token: "d4".repeat(24), name: "Phone C", avatar: 4 });
+    const seen = await profile;
+    assert.equal(seen.trophies, 60);
+    assert.equal(seen.telegram.id, String(tid));
+    assert.equal(seen.verified, true);
+
+    // Winning on device C lands on the same account.
+    const third = await playWin(deviceC, rivalSocket, { token: "d4".repeat(24), name: "Phone C", avatar: 4 }, { token: rival, name: "Rival", avatar: 2 });
+    assert.ok(third.profile.trophies > 60);
+
+    // Device D proves the session with the signed token instead of a cookie.
+    const deviceD = await open();
+    const viaToken = waitFor(deviceD, "profile");
+    deviceD.emit("hello", { token: "e5".repeat(24), name: "Tab D", avatar: 5, session: dataA.session });
+    assert.equal((await viaToken).trophies, third.profile.trophies);
+
+    // A forged session is ignored: that socket stays a plain guest.
+    const flipped = dataA.session.replace(/\.(.{5})(.)/, (all, head, c) => "." + head + (c === "A" ? "B" : "A"));
+    const deviceE = await open("xo_session=" + flipped);
+    const guestProfile = waitFor(deviceE, "profile", p => p && p.trophies > 0).then(() => "leaked", () => "guest");
+    deviceE.emit("hello", { token: "f6".repeat(24), name: "Forger", avatar: 6 });
+    assert.equal(await guestProfile, "guest");
+
+    // Another Telegram account presenting device A's old guest token gets nothing.
+    const thief = await (await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(990099), guestToken: guestA })).json();
+    assert.equal(thief.guest, "skipped");
+    assert.equal(thief.profile.trophies, 0);
+
+    const board = await (await fetch(base + "/leaderboard")).json();
+    const entry = board.players.find(p => p.trophies === third.profile.trophies && p.verified);
+    assert.ok(entry, "verified account appears on the leaderboard");
+    assert.ok(!JSON.stringify(board).includes(String(tid)), "Telegram ids are never exposed");
+  });
+});
 TESTS
 
 # ------------------------------------------------------------
@@ -7220,17 +8369,19 @@ COPY package.json package-lock.json ./
 
 RUN npm ci --omit=dev --ignore-scripts
 
-COPY server.js database.js backup.js tests.js ./
+COPY server.js database.js telegram-auth.js backup.js tests.js ./
 COPY public ./public
 
 RUN node --check server.js \
     && node --check database.js \
+    && node --check telegram-auth.js \
     && node --check backup.js \
     && node --check public/engine.js \
     && node --check public/speed.js \
     && node --check public/ranks.js \
     && node --check public/fx.js \
     && node --check public/sound.js \
+    && node --check public/telegram.js \
     && node --check public/sw.js \
     && node --check public/speed-ui.js \
     && node --check public/game.js \
@@ -7268,6 +8419,9 @@ services:
       NODE_ENV: production
       PORT: 3000
       DB_PATH: /data/arena.db
+      # Optional Telegram sign-in / Mini App. Empty = guest-only (default).
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8090}:3000"
     volumes:
@@ -7324,7 +8478,10 @@ COMPOSE
 cat > .env <<ENVFILE
 HOST_PORT=$PORT
 BIND_ADDRESS=$BIND_ADDRESS
+TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-}
 ENVFILE
+chmod 600 .env
 
 cat > .dockerignore <<'IGNORE'
 .git

@@ -5,6 +5,7 @@ const { after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
+const crypto = require("node:crypto");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { io: connect } = require("socket.io-client");
@@ -13,6 +14,7 @@ const XO = require("./public/engine.js");
 const Speed = require("./public/speed.js");
 const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
+const Telegram = require("./telegram-auth.js");
 const { server, io } = require("./server.js");
 
 test("Initial board is empty", () => {
@@ -395,6 +397,7 @@ test("Required frontend assets exist", () => {
     "public/ranks.js",
     "public/fx.js",
     "public/sound.js",
+    "public/telegram.js",
     "public/speed-ui.js",
     "public/sw.js",
     "node_modules/lottie-web/build/player/lottie_light.min.js"
@@ -656,4 +659,310 @@ test("Assets are cache-busted, versioned and served with the right headers", asy
     assert.ok(worker.includes('"' + path + '"'), "service worker bypasses " + path);
   }
   assert.equal((await fetch(base + "/nope.js")).status, 404);
+});
+
+// ------------------------------------------------------------
+// Telegram authentication
+// ------------------------------------------------------------
+// Independent signers written straight from Telegram's documentation, so the
+// server's verifier is never checked against itself.
+const BOT_TOKEN = "123456789:AAFakeTestTokenForXoArena_0123456789";
+const BOT_NAME = "XoArenaTestBot";
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+function signInitData(fields, token = BOT_TOKEN) {
+  const params = new URLSearchParams(fields);
+  const check = [...params.keys()].sort().map(k => k + "=" + params.get(k)).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(token).digest();
+  params.set("hash", crypto.createHmac("sha256", secret).update(check).digest("hex"));
+  return params.toString();
+}
+
+function signWidget(user, token = BOT_TOKEN) {
+  const check = Object.keys(user).sort().map(k => k + "=" + user[k]).join("\n");
+  const secret = crypto.createHash("sha256").update(token).digest();
+  return { ...user, hash: crypto.createHmac("sha256", secret).update(check).digest("hex") };
+}
+
+function miniAppData(id, extra = {}) {
+  return signInitData({
+    query_id: "AAHdF6IQAAAAAN0XohDhrOrc",
+    user: JSON.stringify({ id, first_name: "Tele" + id, username: "tele_" + id, language_code: "en" }),
+    auth_date: String(nowSeconds()),
+    ...extra
+  }, extra.__token || BOT_TOKEN);
+}
+
+test("Telegram Mini App initData: valid HMAC accepted, tampering rejected", () => {
+  const data = miniAppData(4242, { start_param: "room_abcdef12" });
+  const ok = Telegram.verifyWebApp(data, BOT_TOKEN);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.user, { id: "4242", firstName: "Tele4242", lastName: null, username: "tele_4242" });
+  assert.equal(ok.startParam, "room_ABCDEF12", "room deep link read from verified initData");
+
+  // Change the user after signing: the HMAC no longer matches.
+  const tampered = new URLSearchParams(data);
+  tampered.set("user", JSON.stringify({ id: 1, first_name: "Admin" }));
+  assert.equal(Telegram.verifyWebApp(tampered.toString(), BOT_TOKEN).reason, "bad_hash");
+
+  const badHash = new URLSearchParams(data);
+  badHash.set("hash", "0".repeat(64));
+  assert.equal(Telegram.verifyWebApp(badHash.toString(), BOT_TOKEN).reason, "bad_hash");
+
+  const noHash = new URLSearchParams(data);
+  noHash.delete("hash");
+  assert.equal(Telegram.verifyWebApp(noHash.toString(), BOT_TOKEN).ok, false);
+
+  assert.equal(Telegram.verifyWebApp(data, "999:another-bot").reason, "bad_hash", "other bot's token");
+  assert.equal(Telegram.verifyWebApp(data + "&auth_date=1", BOT_TOKEN).reason, "duplicate_field");
+  assert.equal(Telegram.verifyWebApp(data, "").reason, "disabled");
+  assert.equal(Telegram.verifyWebApp("x".repeat(5000), BOT_TOKEN).ok, false);
+
+  const junkParam = Telegram.verifyWebApp(miniAppData(5, { start_param: "room_../../x" }), BOT_TOKEN);
+  assert.equal(junkParam.ok, true);
+  assert.equal(junkParam.startParam, null, "unknown launch parameters are ignored");
+});
+
+test("Telegram Mini App initData: stale and future auth_date rejected", () => {
+  const old = miniAppData(7, { auth_date: String(nowSeconds() - 24 * 3600 - 5) });
+  assert.equal(Telegram.verifyWebApp(old, BOT_TOKEN).reason, "expired");
+  const almost = miniAppData(7, { auth_date: String(nowSeconds() - 24 * 3600 + 60) });
+  assert.equal(Telegram.verifyWebApp(almost, BOT_TOKEN).ok, true);
+  const future = miniAppData(7, { auth_date: String(nowSeconds() + 3600) });
+  assert.equal(Telegram.verifyWebApp(future, BOT_TOKEN).reason, "auth_date_in_future");
+});
+
+test("Telegram Login Widget: valid HMAC accepted, tampered and expired rejected", () => {
+  const user = signWidget({ id: 9001, first_name: "Wid", username: "wid_get", photo_url: "https://t.me/i/userpic/320/x.jpg", auth_date: nowSeconds() });
+  const ok = Telegram.verifyWidget(user, BOT_TOKEN);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.user.id, "9001");
+
+  assert.equal(Telegram.verifyWidget({ ...user, id: 1 }, BOT_TOKEN).reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget({ ...user, hash: "f".repeat(64) }, BOT_TOKEN).reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget(user, "999:another-bot").reason, "bad_hash");
+  assert.equal(Telegram.verifyWidget({ ...user, extra: { nested: true } }, BOT_TOKEN).ok, false);
+
+  // The Mini App key and the widget key differ: one flow's data never passes the other.
+  const webAppStyle = signInitData({ id: "9001", first_name: "Wid", auth_date: String(nowSeconds()) });
+  assert.equal(Telegram.verifyWidget(Object.fromEntries(new URLSearchParams(webAppStyle)), BOT_TOKEN).reason, "bad_hash");
+
+  const expired = signWidget({ id: 9001, first_name: "Wid", auth_date: nowSeconds() - 2 * 24 * 3600 });
+  assert.equal(Telegram.verifyWidget(expired, BOT_TOKEN).reason, "expired");
+});
+
+test("Telegram sessions are signed, expire, and are bound to the bot token", () => {
+  const token = Telegram.signSession({ id: "777", firstName: "Sev", username: "sev" }, BOT_TOKEN);
+  assert.deepEqual(Telegram.verifySession(token, BOT_TOKEN), { id: "777", firstName: "Sev", username: "sev" });
+
+  const [body, mac] = token.split(".");
+  const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body, "base64url")), tid: "1" })).toString("base64url");
+  assert.equal(Telegram.verifySession(forged + "." + mac, BOT_TOKEN), null, "edited payload");
+  const last = mac.slice(-1);
+  const respelled = mac.slice(0, -1) + (last === "A" ? "B" : last === "B" ? "A" : last === "Q" ? "R" : "Q");
+  assert.equal(Telegram.verifySession(body + "." + respelled, BOT_TOKEN), null, "non-canonical signature text");
+  assert.equal(Telegram.verifySession(token, "999:another-bot"), null, "rotated bot token revokes sessions");
+  assert.equal(Telegram.verifySession(token, ""), null);
+  assert.equal(Telegram.verifySession("garbage", BOT_TOKEN), null);
+  const expired = Telegram.signSession({ id: "777" }, BOT_TOKEN, { now: Date.now() - 200 * 86400 * 1000 });
+  assert.equal(Telegram.verifySession(expired, BOT_TOKEN), null);
+  assert.equal(Telegram.readCookie("a=1; xo_session=abc%2E; b=2", "xo_session"), "abc.");
+});
+
+test("Telegram linking binds or merges guest progress and never steals another account's", () => {
+  const guest = id => ({ id, name: "G", avatar: 0 });
+  const g1 = "1a".repeat(32);
+  const g2 = "2b".repeat(32);
+  const opponent = "3c".repeat(32);
+  Database.record("link-1", finishedGame("X"), { X: guest(g1), O: guest(opponent) });
+  Database.record("link-2", finishedGame("X"), { X: guest(g2), O: guest(opponent) });
+
+  const bound = Database.linkTelegram("5001", g1, { name: "Tg", avatar: 1 });
+  assert.equal(bound.guest, "bound");
+  assert.equal(bound.id, g1, "first guest row becomes the account");
+  assert.equal(bound.player.trophies, 30);
+  assert.equal(bound.player.verified, true);
+  assert.equal(Database.guestUsable(g1), false, "bound guest token no longer earns");
+
+  const merged = Database.linkTelegram("5001", g2, { name: "Tg", avatar: 1 });
+  assert.equal(merged.guest, "merged");
+  assert.equal(merged.player.trophies, 60);
+  assert.equal(merged.player.wins, 2);
+  assert.equal(Database.getPlayer(g2), null, "merged guest row is consumed");
+
+  const again = Database.linkTelegram("5001", g2, { name: "Tg", avatar: 1 });
+  assert.equal(again.player.trophies, 60, "merging twice adds nothing");
+
+  const thief = Database.linkTelegram("5002", g1, { name: "Thief", avatar: 2 });
+  assert.equal(thief.guest, "skipped");
+  assert.equal(thief.player.trophies, 0, "another Telegram account cannot claim bound trophies");
+  assert.equal(Database.getPlayer(g1).trophies, 60);
+
+  assert.throws(() => Database.linkTelegram("not-a-number", null, { name: "x", avatar: 0 }));
+});
+
+async function withTelegram(fn) {
+  const before = [process.env.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_BOT_USERNAME];
+  process.env.TELEGRAM_BOT_TOKEN = BOT_TOKEN;
+  process.env.TELEGRAM_BOT_USERNAME = BOT_NAME;
+  try {
+    return await fn();
+  } finally {
+    if (before[0] === undefined) delete process.env.TELEGRAM_BOT_TOKEN; else process.env.TELEGRAM_BOT_TOKEN = before[0];
+    if (before[1] === undefined) delete process.env.TELEGRAM_BOT_USERNAME; else process.env.TELEGRAM_BOT_USERNAME = before[1];
+  }
+}
+
+function postJson(base, path, body, headers = {}) {
+  return fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body)
+  });
+}
+
+test("Auth endpoints stay off without credentials and never leak the token", async () => {
+  const base = await start();
+  delete process.env.TELEGRAM_BOT_TOKEN;
+  delete process.env.TELEGRAM_BOT_USERNAME;
+  assert.deepEqual(await (await fetch(base + "/auth/config")).json(), { telegramEnabled: false, botUsername: null });
+  assert.equal((await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(1) })).status, 404);
+
+  await withTelegram(async () => {
+    const response = await fetch(base + "/auth/config");
+    const text = await response.text();
+    assert.deepEqual(JSON.parse(text), { telegramEnabled: true, botUsername: BOT_NAME });
+    assert.ok(!text.includes(BOT_TOKEN) && !text.includes("AAFake"), "bot token never exposed");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+
+    const formPost = await fetch(base + "/auth/telegram/webapp", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "initData=" + encodeURIComponent(miniAppData(1))
+    });
+    assert.equal(formPost.status, 415, "only JSON bodies (no simple cross-site form posts)");
+
+    const tampered = new URLSearchParams(miniAppData(1));
+    tampered.set("user", JSON.stringify({ id: 2, first_name: "Eve" }));
+    const bad = await postJson(base, "/auth/telegram/webapp", { initData: tampered.toString() });
+    assert.equal(bad.status, 401);
+    assert.equal(bad.headers.get("set-cookie"), null);
+
+    const stale = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(1, { auth_date: String(nowSeconds() - 90000) }) });
+    assert.equal(stale.status, 401);
+    assert.equal((await stale.json()).error, "expired");
+
+    const widgetBad = await postJson(base, "/auth/telegram/widget", { user: { ...signWidget({ id: 3, first_name: "W", auth_date: nowSeconds() }), id: 4 } });
+    assert.equal(widgetBad.status, 401);
+
+    const proxied = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(31) }, { "X-Forwarded-Proto": "https" });
+    assert.equal(proxied.status, 200);
+    assert.match(proxied.headers.get("set-cookie"), /HttpOnly; Max-Age=\d+; SameSite=None; Secure/);
+  });
+});
+
+async function socketWithCookie(base, cookie) {
+  const socket = connect(base, { autoConnect: false, reconnection: false, extraHeaders: cookie ? { cookie } : {} });
+  const connected = waitFor(socket, "connect");
+  socket.connect();
+  await connected;
+  return socket;
+}
+
+async function playWin(winner, loser, winnerProfile, loserProfile) {
+  const assigned = waitFor(winner, "assigned");
+  winner.emit("create", { profile: winnerProfile });
+  const { code } = await assigned;
+  const ready = waitFor(winner, "state", s => s.ready);
+  loser.emit("join", { code, profile: loserProfile });
+  const state = await ready;
+  await sleep(state.graceMs + 60);
+  for (const [player, index] of [[winner, 0], [loser, 3], [winner, 1], [loser, 4]]) {
+    assert.equal(await sendMove(player, code, 1, index), true);
+  }
+  const reward = waitFor(winner, "reward");
+  assert.equal(await sendMove(winner, code, 1, 2), true);
+  const result = await reward;
+  const closed = waitFor(loser, "closed");
+  winner.emit("leave");
+  await closed;
+  return result;
+}
+
+test("Same Telegram account keeps its trophies across devices", async t => {
+  const base = await start();
+  await withTelegram(async () => {
+    const tid = 880088;
+    const guestA = "a1".repeat(24);
+    const guestB = "b2".repeat(24);
+    const rival = "c3".repeat(24);
+    const sockets = [];
+    t.after(() => sockets.forEach(s => s.disconnect()));
+    const open = async cookie => { const s = await socketWithCookie(base, cookie); sockets.push(s); return s; };
+
+    // Device A plays as a guest and wins, then signs in inside Telegram.
+    const deviceA = await open();
+    const rivalSocket = await open();
+    const first = await playWin(deviceA, rivalSocket,
+      { token: guestA, name: "Dev A", avatar: 1 }, { token: rival, name: "Rival", avatar: 2 });
+    assert.equal(first.profile.trophies, 30);
+
+    const loginA = await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(tid), guestToken: guestA, name: "" });
+    assert.equal(loginA.status, 200);
+    const dataA = await loginA.json();
+    assert.equal(dataA.guest, "bound");
+    assert.equal(dataA.profile.trophies, 30);
+    assert.equal(dataA.profile.name, "Tele" + tid, "Telegram first name fills an unset nickname");
+    assert.equal(dataA.telegram.id, String(tid));
+    assert.match(loginA.headers.get("set-cookie"), /^xo_session=[^;]+; Path=\/; HttpOnly; Max-Age=\d+; SameSite=Lax$/);
+
+    // Device B: another guest with its own win signs in with the Login Widget.
+    const deviceB = await open();
+    await playWin(deviceB, rivalSocket, { token: guestB, name: "Dev B", avatar: 3 }, { token: rival, name: "Rival", avatar: 2 });
+    const loginB = await postJson(base, "/auth/telegram/widget", {
+      user: signWidget({ id: tid, first_name: "Tele" + tid, auth_date: nowSeconds() }),
+      guestToken: guestB
+    });
+    const dataB = await loginB.json();
+    assert.equal(dataB.guest, "merged");
+    assert.equal(dataB.profile.trophies, 60);
+
+    // Device C: a brand-new browser (fresh guest token) with only the session cookie.
+    const cookie = loginB.headers.get("set-cookie").split(";")[0];
+    assert.equal((await (await fetch(base + "/auth/me", { headers: { cookie } })).json()).telegram.id, String(tid));
+    const deviceC = await open(cookie);
+    const profile = waitFor(deviceC, "profile");
+    deviceC.emit("hello", { token: "d4".repeat(24), name: "Phone C", avatar: 4 });
+    const seen = await profile;
+    assert.equal(seen.trophies, 60);
+    assert.equal(seen.telegram.id, String(tid));
+    assert.equal(seen.verified, true);
+
+    // Winning on device C lands on the same account.
+    const third = await playWin(deviceC, rivalSocket, { token: "d4".repeat(24), name: "Phone C", avatar: 4 }, { token: rival, name: "Rival", avatar: 2 });
+    assert.ok(third.profile.trophies > 60);
+
+    // Device D proves the session with the signed token instead of a cookie.
+    const deviceD = await open();
+    const viaToken = waitFor(deviceD, "profile");
+    deviceD.emit("hello", { token: "e5".repeat(24), name: "Tab D", avatar: 5, session: dataA.session });
+    assert.equal((await viaToken).trophies, third.profile.trophies);
+
+    // A forged session is ignored: that socket stays a plain guest.
+    const flipped = dataA.session.replace(/\.(.{5})(.)/, (all, head, c) => "." + head + (c === "A" ? "B" : "A"));
+    const deviceE = await open("xo_session=" + flipped);
+    const guestProfile = waitFor(deviceE, "profile", p => p && p.trophies > 0).then(() => "leaked", () => "guest");
+    deviceE.emit("hello", { token: "f6".repeat(24), name: "Forger", avatar: 6 });
+    assert.equal(await guestProfile, "guest");
+
+    // Another Telegram account presenting device A's old guest token gets nothing.
+    const thief = await (await postJson(base, "/auth/telegram/webapp", { initData: miniAppData(990099), guestToken: guestA })).json();
+    assert.equal(thief.guest, "skipped");
+    assert.equal(thief.profile.trophies, 0);
+
+    const board = await (await fetch(base + "/leaderboard")).json();
+    const entry = board.players.find(p => p.trophies === third.profile.trophies && p.verified);
+    assert.ok(entry, "verified account appears on the leaderboard");
+    assert.ok(!JSON.stringify(board).includes(String(tid)), "Telegram ids are never exposed");
+  });
 });
