@@ -12,7 +12,6 @@
   <meta name="description" content="Tic tac toe on a 15-second clock. Play online, with a friend or against the computer.">
   <title>XO Arena Pro</title>
 <meta name="claude:search" content="A mobile tic tac toe game on a 15-second clock. Tap a square to place your mark against the computer at three levels or pass the phone to a friend. If nobody gets three in a row, the faster player wins. Neon ice-blue X and pink O on a deep violet arena with a glowing timer ring around the board.">
-  <link rel="preload" as="image" href="art/board.webp">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
@@ -111,7 +110,15 @@
           </g>
           <ellipse cx="180" cy="196" rx="120" ry="10" fill="#000" opacity=".35"/>
         </svg>
-        <img class="hero-art" src="art/hero.webp" alt="" width="1000" height="533" decoding="async" fetchpriority="high" draggable="false">
+        <div class="hero-piece hero-x" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="58" fill="url(#glowx)"/><use href="#sx" x="10" y="10" width="100" height="100"/></svg>
+        </div>
+        <div class="hero-piece hero-o" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="58" fill="url(#glowo)"/><use href="#so" x="10" y="10" width="100" height="100"/></svg>
+        </div>
+        <div class="hero-piece hero-bolt" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="56" fill="url(#glowv)"/><use href="#sbolt" x="22" y="18" width="76" height="76"/></svg>
+        </div>
         <svg class="hero-streaks" viewBox="0 0 360 220" aria-hidden="true">
           <g stroke-linecap="round" fill="none">
             <path d="M22 70H88" stroke="#3df5e4" stroke-opacity=".5" stroke-width="3"/>
@@ -217,7 +224,7 @@
 
       <div class="plates">
         <div class="plate plate-x" id="cardX">
-          <img class="plate-mark" src="art/x.webp" alt="" width="40" height="40" draggable="false">
+          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
           <div class="plate-info">
             <small id="labelX">You</small>
             <span class="plate-avg">avg <b id="avgX">--</b></span>
@@ -230,7 +237,7 @@
             <small id="labelO">Computer</small>
             <span class="plate-avg">avg <b id="avgO">--</b></span>
           </div>
-          <img class="plate-mark" src="art/o.webp" alt="" width="40" height="40" draggable="false">
+          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
         </div>
         <span class="plate-vs" id="scoreD" aria-label="Round">1</span>
       </div>

@@ -68,50 +68,10 @@
   }
 
   // ------------------------------------------------------------
-  // Sound: recorded effects (CC0 studio pack) through Web Audio,
-  // with a tiny synth fallback until the files are decoded
+  // Sound: small Web Audio synth (no files to download)
   // ------------------------------------------------------------
-  const SFX_FILES = {
-    x: "sfx/x.mp3", o: "sfx/o.mp3", ui: "sfx/ui.mp3", tick: "sfx/tick.mp3",
-    win: "sfx/win.mp3", popper: "sfx/popper.mp3", speed: "sfx/speed.mp3", coin: "sfx/coin.mp3",
-    lose: "sfx/lose.mp3", timeout: "sfx/timeout.mp3", boing: "sfx/boing.mp3", whoosh: "sfx/whoosh.mp3"
-  };
-  const rawSounds = {};   // ArrayBuffers fetched early
-  const buffers = {};     // decoded AudioBuffers
   let audio = null;
   let master = null;
-  let decoding = false;
-
-  function fileBytes(src) {
-    if (src.startsWith("data:")) {
-      const bin = atob(src.slice(src.indexOf(",") + 1));
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return Promise.resolve(out.buffer);
-    }
-    return fetch(src).then(r => (r.ok ? r.arrayBuffer() : Promise.reject(r.status)));
-  }
-
-  // Download the clips while the player is still on the home screen
-  const soundsReady = Promise.all(
-    Object.entries(SFX_FILES).map(([name, src]) =>
-      fileBytes(src).then(data => { rawSounds[name] = data; }).catch(() => {})
-    )
-  );
-
-  function decodeAll() {
-    if (decoding || !audio) return;
-    decoding = true;
-    soundsReady.then(() => {
-      for (const [name, data] of Object.entries(rawSounds)) {
-        try {
-          const done = b => { buffers[name] = b; };
-          const p = audio.decodeAudioData(data.slice(0), done, () => {});
-          if (p && p.then) p.then(done, () => {});
-        } catch {}
-      }
-    });
-  }
 
   function unlockAudio() {
     if (!soundEnabled) return;
@@ -121,35 +81,15 @@
       if (!audio) {
         audio = new Context({ latencyHint: "interactive" });
         master = audio.createDynamicsCompressor();
-        master.threshold.value = -12;
-        master.ratio.value = 4;
+        master.threshold.value = -14;
+        master.ratio.value = 6;
         const out = audio.createGain();
         out.gain.value = .9;
         master.connect(out);
         out.connect(audio.destination);
       }
       if (audio.state === "suspended") audio.resume().catch(() => {});
-      decodeAll();
     } catch {}
-  }
-
-  function playSound(name, { at = 0, vol = 1, rate = 1 } = {}) {
-    if (!soundEnabled || !audio || audio.state !== "running") return false;
-    const buffer = buffers[name];
-    if (!buffer) return false;
-    try {
-      const src = audio.createBufferSource();
-      src.buffer = buffer;
-      src.playbackRate.value = rate * (1 + (Math.random() - .5) * .06);
-      const gain = audio.createGain();
-      gain.gain.value = vol;
-      src.connect(gain);
-      gain.connect(master);
-      src.start(audio.currentTime + at);
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   function voice({ freq, to = null, type = "sine", at = 0, dur = .16, vol = .16, attack = .006 }) {
@@ -172,32 +112,29 @@
   }
 
   const sfx = {
-    x() { playSound("x", { vol: .8 }) || voice({ freq: 880, to: 1320, type: "triangle", dur: .12, vol: .14 }); },
-    o() { playSound("o", { vol: .8 }) || voice({ freq: 520, to: 780, type: "triangle", dur: .14, vol: .15 }); },
-    ui() { playSound("ui", { vol: .55 }) || voice({ freq: 660, type: "sine", dur: .07, vol: .06 }); },
-    whoosh() { playSound("whoosh", { vol: .45 }); },
-    boing() { playSound("boing", { vol: .5 }); },
-    tick(n) { playSound("tick", { vol: n <= 2 ? .9 : .6, rate: n <= 2 ? 1.25 : 1 }) || voice({ freq: n <= 2 ? 1180 : 940, type: "square", dur: .05, vol: .035, attack: .002 }); },
+    x() {
+      voice({ freq: 880, to: 1320, type: "triangle", dur: .12, vol: .14 });
+      voice({ freq: 1760, type: "sine", at: .02, dur: .08, vol: .05 });
+    },
+    o() {
+      voice({ freq: 520, to: 780, type: "triangle", dur: .14, vol: .15 });
+      voice({ freq: 1040, type: "sine", at: .02, dur: .09, vol: .05 });
+    },
+    ui() { voice({ freq: 660, type: "sine", dur: .07, vol: .06 }); },
+    tick(n) { voice({ freq: n <= 2 ? 1180 : 940, type: "square", dur: .05, vol: .035, attack: .002 }); },
     win() {
-      if (!playSound("popper", { vol: .8 })) {
-        [523, 659, 784, 1047].forEach((f, i) => voice({ freq: f, type: "triangle", at: i * .085, dur: .3, vol: .13 }));
-        return;
-      }
-      playSound("win", { at: .18, vol: .7 });
+      [523, 659, 784, 1047, 1319].forEach((f, i) => {
+        voice({ freq: f, type: "triangle", at: i * .085, dur: .3, vol: .13 });
+        voice({ freq: f * 2, type: "sine", at: i * .085 + .01, dur: .2, vol: .03 });
+      });
     },
     speed() {
-      if (!playSound("coin", { vol: .7 })) {
-        [784, 1047, 1568].forEach((f, i) => voice({ freq: f, type: "triangle", at: i * .08, dur: .26, vol: .12 }));
-        return;
-      }
-      playSound("speed", { at: .16, vol: .75 });
-      playSound("win", { at: .4, vol: .45 });
+      voice({ freq: 300, to: 2200, type: "sawtooth", dur: .28, vol: .05 });
+      [784, 1047, 1568].forEach((f, i) => voice({ freq: f, type: "triangle", at: .2 + i * .08, dur: .26, vol: .12 }));
     },
     lose() {
-      playSound("lose", { vol: .85 }) ||
-        [392, 330, 262].forEach((f, i) => voice({ freq: f, to: f * .94, type: "triangle", at: i * .13, dur: .28, vol: .12 }));
-    },
-    timeout() { playSound("timeout", { vol: .8 }); }
+      [392, 330, 262].forEach((f, i) => voice({ freq: f, to: f * .94, type: "triangle", at: i * .13, dur: .28, vol: .12 }));
+    }
   };
 
   function setSoundButton() {
@@ -253,16 +190,25 @@
   }
 
   // ------------------------------------------------------------
-  // Marks: rendered 3D pieces that drop onto the board
+  // Marks: inline SVG drawn with stroke animation
   // ------------------------------------------------------------
-  const ART = { X: "art/x.webp", O: "art/o.webp" };
-  // Decode the pieces up front so the first move never waits on an image
-  Object.values(ART).forEach(src => {
-    const img = new Image();
-    img.decoding = "async";
-    img.src = src;
-    img.decode?.().catch(() => {});
-  });
+  const MARKS = {
+    X:
+      '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
+      '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowx)" stroke="none"/>' +
+      '<path class="after" d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17"/>' +
+      '<path class="draw" pathLength="1" d="M27 27L73 73" stroke="url(#gx)" stroke-width="17"/>' +
+      '<path class="draw d2" pathLength="1" d="M73 27L27 73" stroke="url(#gx)" stroke-width="17"/>' +
+      '<path class="after" d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2"/>' +
+      "</svg>",
+    O:
+      '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
+      '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowo)" stroke="none"/>' +
+      '<circle class="after" cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16"/>' +
+      '<circle class="draw" pathLength="1" cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" transform="rotate(-120 50 50)"/>' +
+      '<path class="after" d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2"/>' +
+      "</svg>"
+  };
 
   function clearMark(index) {
     const cell = cells[index];
@@ -279,14 +225,7 @@
     const mark = document.createElement("span");
     mark.className = "mark";
     mark.setAttribute("aria-hidden", "true");
-    const ring = document.createElement("i");
-    ring.className = "splash";
-    const img = document.createElement("img");
-    img.src = ART[symbol];
-    img.alt = "";
-    img.draggable = false;
-    img.decoding = "async";
-    mark.append(ring, img);
+    mark.innerHTML = MARKS[symbol];
     cell.appendChild(mark);
   }
 
@@ -454,7 +393,6 @@
     void sheet.offsetWidth;
     sheet.classList.add("open");
     scrim.classList.add("open");
-    sfx.boing();
     setTimeout(() => SpeedUI.playBars(), 60);
     updateSheetButtons();
   }
@@ -642,8 +580,7 @@
         winner === "X" ? [ICE, "#e9fffd", VOLT, "#20c9d6"] : [ROSE, "#fff0f8", VOLT, "#f2388f"]
       ), reason === "classic" ? 380 : 120);
     } else {
-      if (reason === "timeout") sfx.timeout();
-      setTimeout(() => sfx.lose(), reason === "timeout" ? 380 : 0);
+      sfx.lose();
       haptic([60, 40, 60]);
     }
 
@@ -661,7 +598,6 @@
     $("scoreX").textContent = "0";
     $("scoreO").textContent = "0";
     closeSheet(true);
-    sfx.whoosh();
     showScreen("match");
   }
 

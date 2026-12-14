@@ -39,12 +39,6 @@ const files = new Map([
   ["/icon-512.png", ["icon-512.png", "image/png"]]
 ]);
 
-// Rendered art and recorded sound effects (long cache: names change with content)
-const ART = ["x", "o", "board", "hero", "trophy", "bolt"];
-const SFX = ["x", "o", "ui", "tick", "win", "popper", "speed", "lose", "timeout", "boing", "whoosh", "coin"];
-for (const name of ART) files.set("/art/" + name + ".webp", ["art/" + name + ".webp", "image/webp"]);
-for (const name of SFX) files.set("/sfx/" + name + ".mp3", ["sfx/" + name + ".mp3", "audio/mpeg"]);
-
 function commitResult(room, game) {
   if (game.result) {
     try {
@@ -143,7 +137,7 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, {
       "Content-Type": type,
-      "Cache-Control": /^\/(art|sfx)\//.test(pathname) ? "public, max-age=86400" : "no-cache"
+      "Cache-Control": "no-cache"
     });
     res.end(req.method === "HEAD" ? undefined : content);
   });
