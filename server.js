@@ -32,7 +32,11 @@ const files = new Map([
   ["/engine.js", ["engine.js", "text/javascript; charset=utf-8"]],
   ["/speed.js", ["speed.js", "text/javascript; charset=utf-8"]],
   ["/speed-ui.js", ["speed-ui.js", "text/javascript; charset=utf-8"]],
-  ["/game.js", ["game.js", "text/javascript; charset=utf-8"]]
+  ["/game.js", ["game.js", "text/javascript; charset=utf-8"]],
+  ["/manifest.webmanifest", ["manifest.webmanifest", "application/manifest+json; charset=utf-8"]],
+  ["/icon.svg", ["icon.svg", "image/svg+xml"]],
+  ["/icon-192.png", ["icon-192.png", "image/png"]],
+  ["/icon-512.png", ["icon-512.png", "image/png"]]
 ]);
 
 function commitResult(room, game) {
