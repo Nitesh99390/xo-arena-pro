@@ -2,14 +2,14 @@
   "use strict";
 
   const $ = id => document.getElementById(id);
-  const CYAN = "#49f9ea";
-  const PINK = "#ff70b6";
+  const ICE = "#3df5e4";
+  const ROSE = "#ff5aa5";
+  const VOLT = "#ffcf3d";
 
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const socket = typeof window.io === "function" ? window.io() : null;
 
   const cells = [];
-  const animations = new Map();
 
   let game = XO.createGame();
   let mode = "home";
@@ -25,220 +25,224 @@
   let pendingMove = false;
   let joining = false;
   let joinTimer = null;
+  let sheetTimer = null;
 
-  let soundEnabled = true;
-  let audio = null;
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+  };
+  let soundEnabled = store.get("xo-sound") !== "off";
   let celebrationFrame = 0;
   let version = 0;
   let moveRequest = 0;
 
-  // Decorative starfield
-  if (!reducedMotion) {
-    const fragment = document.createDocumentFragment();
-    for (let i = 0; i < 32; i++) {
-      const star = document.createElement("i");
-      star.className = "star";
-      star.style.left = Math.random() * 100 + "%";
-      star.style.top = Math.random() * 100 + "%";
-      star.style.animationDelay = -Math.random() * 5 + "s";
-      star.style.animationDuration = 2 + Math.random() * 4 + "s";
-      fragment.appendChild(star);
-    }
-    $("stars").appendChild(fragment);
+  // ------------------------------------------------------------
+  // Touch feedback: react on pointerdown, not on click
+  // ------------------------------------------------------------
+  const PRESSABLE = ".btn, .icon-btn, .chip-btn, .cell";
+  let pressed = null;
+
+  function release() {
+    if (pressed) pressed.classList.remove("is-pressed");
+    pressed = null;
   }
 
-  // Sound engine
+  document.addEventListener("pointerdown", event => {
+    const target = event.target.closest(PRESSABLE);
+    if (!target || target.disabled) return;
+    release();
+    pressed = target;
+    target.classList.add("is-pressed");
+    unlockAudio();
+  }, { passive: true });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(type =>
+    document.addEventListener(type, release, { passive: true })
+  );
+  document.addEventListener("contextmenu", event => {
+    if (event.target.closest(PRESSABLE)) event.preventDefault();
+  });
+
+  function haptic(pattern) {
+    if (!soundEnabled) return;
+    try { navigator.vibrate?.(pattern); } catch {}
+  }
+
+  // ------------------------------------------------------------
+  // Sound: small Web Audio synth (no files to download)
+  // ------------------------------------------------------------
+  let audio = null;
+  let master = null;
+
   function unlockAudio() {
     if (!soundEnabled) return;
     try {
       const Context = window.AudioContext || window.webkitAudioContext;
       if (!Context) return;
-      if (!audio) audio = new Context();
+      if (!audio) {
+        audio = new Context({ latencyHint: "interactive" });
+        master = audio.createDynamicsCompressor();
+        master.threshold.value = -14;
+        master.ratio.value = 6;
+        const out = audio.createGain();
+        out.gain.value = .9;
+        master.connect(out);
+        out.connect(audio.destination);
+      }
       if (audio.state === "suspended") audio.resume().catch(() => {});
     } catch {}
   }
 
-  function tone(frequency, duration = .14, delay = 0) {
-    if (!soundEnabled || !audio) return;
+  function voice({ freq, to = null, type = "sine", at = 0, dur = .16, vol = .16, attack = .006 }) {
+    if (!soundEnabled || !audio || audio.state !== "running") return;
     try {
-      const oscillator = audio.createOscillator();
+      const t = audio.currentTime + at;
+      const osc = audio.createOscillator();
       const gain = audio.createGain();
-      const start = audio.currentTime + delay;
-      oscillator.type = "sine";
-      oscillator.frequency.setValueAtTime(frequency, start);
-      gain.gain.setValueAtTime(.0001, start);
-      gain.gain.exponentialRampToValueAtTime(.08, start + .015);
-      gain.gain.exponentialRampToValueAtTime(.0001, start + duration);
-      oscillator.connect(gain);
-      gain.connect(audio.destination);
-      oscillator.start(start);
-      oscillator.stop(start + duration + .02);
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      if (to) osc.frequency.exponentialRampToValueAtTime(to, t + dur * .8);
+      gain.gain.setValueAtTime(.0001, t);
+      gain.gain.exponentialRampToValueAtTime(vol, t + attack);
+      gain.gain.exponentialRampToValueAtTime(.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t);
+      osc.stop(t + dur + .03);
     } catch {}
   }
 
-  function playMoveSound(symbol) {
-    if (symbol === "X") {
-      tone(520);
-      tone(780, .12, .05);
-    } else {
-      tone(390);
-      tone(590, .12, .05);
+  const sfx = {
+    x() {
+      voice({ freq: 880, to: 1320, type: "triangle", dur: .12, vol: .14 });
+      voice({ freq: 1760, type: "sine", at: .02, dur: .08, vol: .05 });
+    },
+    o() {
+      voice({ freq: 520, to: 780, type: "triangle", dur: .14, vol: .15 });
+      voice({ freq: 1040, type: "sine", at: .02, dur: .09, vol: .05 });
+    },
+    ui() { voice({ freq: 660, type: "sine", dur: .07, vol: .06 }); },
+    tick(n) { voice({ freq: n <= 2 ? 1180 : 940, type: "square", dur: .05, vol: .035, attack: .002 }); },
+    win() {
+      [523, 659, 784, 1047, 1319].forEach((f, i) => {
+        voice({ freq: f, type: "triangle", at: i * .085, dur: .3, vol: .13 });
+        voice({ freq: f * 2, type: "sine", at: i * .085 + .01, dur: .2, vol: .03 });
+      });
+    },
+    speed() {
+      voice({ freq: 300, to: 2200, type: "sawtooth", dur: .28, vol: .05 });
+      [784, 1047, 1568].forEach((f, i) => voice({ freq: f, type: "triangle", at: .2 + i * .08, dur: .26, vol: .12 }));
+    },
+    lose() {
+      [392, 330, 262].forEach((f, i) => voice({ freq: f, to: f * .94, type: "triangle", at: i * .13, dur: .28, vol: .12 }));
     }
-  }
+  };
 
-  function playVictorySound() {
-    [523, 659, 784, 1047].forEach((note, idx) => tone(note, .32, idx * .105));
+  function setSoundButton() {
+    $("soundWaves").toggleAttribute("hidden", !soundEnabled);
+    $("mutedIcon").toggleAttribute("hidden", soundEnabled);
+    $("sound").setAttribute("aria-pressed", String(soundEnabled));
+    $("sound").setAttribute("aria-label", soundEnabled ? "Sound on" : "Sound off");
   }
 
   $("sound").onclick = () => {
     soundEnabled = !soundEnabled;
-    $("soundWaves").toggleAttribute("hidden", !soundEnabled);
-    $("mutedIcon").toggleAttribute("hidden", soundEnabled);
-    $("sound").setAttribute("aria-pressed", String(soundEnabled));
+    store.set("xo-sound", soundEnabled ? "on" : "off");
+    setSoundButton();
     if (soundEnabled) {
       unlockAudio();
-      tone(680);
+      sfx.ui();
+      haptic(8);
     }
   };
+  setSoundButton();
 
-  // Lottie mark animation data
-  const fixed = value => ({ a: 0, k: value });
-
-  function animated(frames) {
-    return {
-      a: 1,
-      k: frames.map((frame, idx) => {
-        const key = { t: frame[0], s: frame[1] };
-        if (idx < frames.length - 1) {
-          key.e = frames[idx + 1][1];
-          key.i = { x: [.35], y: [1] };
-          key.o = { x: [.25], y: [0] };
-        }
-        return key;
-      })
-    };
+  // ------------------------------------------------------------
+  // Screens and toast
+  // ------------------------------------------------------------
+  function showScreen(id) {
+    const next = $(id);
+    const prev = document.querySelector(".screen.is-active");
+    if (prev === next) return;
+    if (prev) {
+      prev.classList.remove("is-active");
+      prev.classList.add("is-leaving");
+      setTimeout(() => {
+        if (!prev.classList.contains("is-active")) prev.hidden = true;
+        prev.classList.remove("is-leaving");
+      }, reducedMotion ? 0 : 300);
+    }
+    next.hidden = false;
+    void next.offsetWidth;
+    next.classList.add("is-active");
   }
 
-  function lottieMark(symbol) {
-    const color = symbol === "X"
-      ? [73 / 255, 249 / 255, 234 / 255, 1]
-      : [1, 112 / 255, 182 / 255, 1];
-
-    function path(start, end) {
-      return {
-        ty: "sh",
-        ks: fixed({ i: [[0, 0], [0, 0]], o: [[0, 0], [0, 0]], v: [start, end], c: false })
-      };
+  let toastTimer = null;
+  function message(text = "", hold = 2600) {
+    const toast = $("message");
+    clearTimeout(toastTimer);
+    if (!text) {
+      toast.classList.remove("show");
+      return;
     }
-
-    function group(shape, start, end) {
-      return {
-        ty: "gr",
-        it: [
-          shape,
-          { ty: "st", c: fixed([...color]), o: fixed(100), w: fixed(10), lc: 2, lj: 2, ml: 4 },
-          { ty: "tm", s: fixed(0), e: animated([[start, [0]], [end, [100]]]), o: fixed(0), m: 1 },
-          { ty: "tr", p: fixed([0, 0]), a: fixed([0, 0]), s: fixed([100, 100]), r: fixed(0), o: fixed(100), sk: fixed(0), sa: fixed(0) }
-        ]
-      };
-    }
-
-    const shapes = symbol === "X"
-      ? [group(path([24, 24], [76, 76]), 0, 11), group(path([76, 24], [24, 76]), 6, 17)]
-      : [group({ ty: "el", p: fixed([50, 50]), s: fixed([58, 58]), d: 1 }, 0, 19)];
-
-    return {
-      v: "5.12.2", fr: 60, ip: 0, op: 28, w: 100, h: 100, ddd: 0, assets: [],
-      layers: [{
-        ddd: 0, ind: 1, ty: 4, nm: symbol, sr: 1,
-        ks: {
-          o: fixed(100),
-          r: animated([[0, [-8]], [16, [3]], [26, [0]]]),
-          p: fixed([50, 50, 0]),
-          a: fixed([50, 50, 0]),
-          s: animated([[0, [68, 68, 100]], [16, [109, 109, 100]], [26, [100, 100, 100]]])
-        },
-        ao: 0, shapes, ip: 0, op: 28, st: 0, bm: 0
-      }],
-      markers: []
-    };
+    toast.textContent = text;
+    toast.classList.add("show");
+    toastTimer = setTimeout(() => toast.classList.remove("show"), hold);
   }
 
-  function svgMark(element, symbol) {
-    const shape = symbol === "X"
-      ? '<path d="M24 24L76 76M76 24L24 76"/>'
-      : '<circle cx="50" cy="50" r="29"/>';
-    element.innerHTML =
-      '<svg viewBox="0 0 100 100" fill="none" stroke="' +
-      (symbol === "X" ? CYAN : PINK) +
-      '" stroke-linecap="round" stroke-width="10">' + shape + '</svg>';
-
-    if (!reducedMotion && element.animate) {
-      element.animate(
-        [{ transform: "scale(.5)", opacity: 0 }, { transform: "scale(1.1)", opacity: 1 }, { transform: "scale(1)", opacity: 1 }],
-        { duration: 300, easing: "ease-out" }
-      );
-    }
-  }
+  // ------------------------------------------------------------
+  // Marks: inline SVG drawn with stroke animation
+  // ------------------------------------------------------------
+  const MARKS = {
+    X:
+      '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
+      '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowx)" stroke="none"/>' +
+      '<path class="after" d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17"/>' +
+      '<path class="draw" pathLength="1" d="M27 27L73 73" stroke="url(#gx)" stroke-width="17"/>' +
+      '<path class="draw d2" pathLength="1" d="M73 27L27 73" stroke="url(#gx)" stroke-width="17"/>' +
+      '<path class="after" d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2"/>' +
+      "</svg>",
+    O:
+      '<svg viewBox="0 0 100 100" fill="none" stroke-linecap="round">' +
+      '<circle class="glow" cx="50" cy="50" r="50" fill="url(#glowo)" stroke="none"/>' +
+      '<circle class="after" cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16"/>' +
+      '<circle class="draw" pathLength="1" cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" transform="rotate(-120 50 50)"/>' +
+      '<path class="after" d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2"/>' +
+      "</svg>"
+  };
 
   function clearMark(index) {
-    const animation = animations.get(index);
-    if (animation) {
-      try { animation.destroy(); } catch {}
-      animations.delete(index);
-    }
     const cell = cells[index];
     cell.replaceChildren();
     cell.className = "cell";
+    cell.style.removeProperty("--wi");
     cell.dataset.mark = "";
   }
 
   function drawMark(index, symbol) {
     const cell = cells[index];
-    clearMark(index);
+    cell.replaceChildren();
     cell.dataset.mark = symbol;
-    cell.classList.add(symbol);
-
-    const mark = document.createElement("div");
+    const mark = document.createElement("span");
     mark.className = "mark";
     mark.setAttribute("aria-hidden", "true");
+    mark.innerHTML = MARKS[symbol];
     cell.appendChild(mark);
-
-    if (!window.lottie || reducedMotion) {
-      svgMark(mark, symbol);
-      return;
-    }
-
-    try {
-      const animation = lottie.loadAnimation({
-        container: mark,
-        renderer: "svg",
-        loop: false,
-        autoplay: true,
-        animationData: lottieMark(symbol),
-        rendererSettings: { preserveAspectRatio: "xMidYMid meet" }
-      });
-      animations.set(index, animation);
-      animation.addEventListener("data_failed", () => {
-        if (mark.isConnected) svgMark(mark, symbol);
-      });
-    } catch {
-      svgMark(mark, symbol);
-    }
   }
 
-  // Board cells
   for (let i = 0; i < 9; i++) {
     const cell = document.createElement("button");
     cell.className = "cell";
     cell.dataset.mark = "";
-    cell.setAttribute("aria-label", "Cell " + (i + 1) + ", empty");
-    cell.onclick = () => play(i);
+    cell.setAttribute("role", "gridcell");
+    cell.setAttribute("aria-label", "Square " + (i + 1) + ", empty");
+    cell.addEventListener("click", () => play(i));
     cells.push(cell);
     $("board").appendChild(cell);
   }
 
-  // Confetti
+  // ------------------------------------------------------------
+  // Confetti (canvas, only runs for ~2.4s after a win)
+  // ------------------------------------------------------------
   const canvas = $("confetti");
   const ctx = canvas.getContext("2d");
 
@@ -252,115 +256,113 @@
 
   function stopConfetti() {
     cancelAnimationFrame(celebrationFrame);
+    celebrationFrame = 0;
     if (ctx) ctx.clearRect(0, 0, innerWidth, innerHeight);
   }
 
-  function celebrate() {
+  function celebrate(palette) {
     if (!ctx || reducedMotion) return;
     stopConfetti();
-
-    const colors = [CYAN, PINK, "#b28cff", "#ffda70", "#ffffff"];
-    const particles = Array.from({ length: 110 }, () => ({
-      x: innerWidth / 2,
-      y: innerHeight * .45,
-      vx: (Math.random() - .5) * 720,
-      vy: -(Math.random() * 560 + 160),
-      size: 4 + Math.random() * 7,
-      angle: Math.random() * Math.PI,
-      spin: (Math.random() - .5) * 12,
-      color: colors[Math.floor(Math.random() * colors.length)]
-    }));
+    resizeCanvas();
+    const colors = palette || [ICE, ROSE, VOLT, "#ffffff", "#9b87ff"];
+    const box = $("boardShell").getBoundingClientRect();
+    const ox = box.left + box.width / 2;
+    const oy = box.top + box.height * .45;
+    const particles = Array.from({ length: 90 }, (_, i) => {
+      const angle = -Math.PI / 2 + (Math.random() - .5) * 2.2;
+      const speed = 380 + Math.random() * 520;
+      return {
+        x: ox, y: oy,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        w: 6 + Math.random() * 6,
+        h: 3 + Math.random() * 4,
+        a: Math.random() * 6.28,
+        spin: (Math.random() - .5) * 14,
+        flip: Math.random() * 6.28,
+        color: colors[i % colors.length]
+      };
+    });
 
     const started = performance.now();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     let last = started;
 
     function frame(now) {
-      const delta = Math.min((now - last) / 1000, .04);
+      const dt = Math.min((now - last) / 1000, .033);
       last = now;
-      const elapsed = (now - started) / 1000;
+      const t = (now - started) / 1000;
       ctx.clearRect(0, 0, innerWidth, innerHeight);
-
+      ctx.globalAlpha = Math.max(0, Math.min(1, (2.4 - t) * 2.2));
       for (const p of particles) {
-        p.x += p.vx * delta;
-        p.y += p.vy * delta;
-        p.vy += 790 * delta;
-        p.angle += p.spin * delta;
-        ctx.save();
-        ctx.translate(p.x, p.y);
-        ctx.rotate(p.angle);
-        ctx.globalAlpha = Math.max(0, Math.min(1, (2.6 - elapsed) * 2));
+        p.vx *= .985;
+        p.vy = p.vy * .985 + 900 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.a += p.spin * dt;
+        p.flip += 9 * dt;
+        const c = Math.cos(p.a) * dpr, s = Math.sin(p.a) * dpr, sy = Math.cos(p.flip);
+        ctx.setTransform(c, s, -s * sy, c * sy, p.x * dpr, p.y * dpr);
         ctx.fillStyle = p.color;
-        ctx.fillRect(-p.size / 2, -p.size / 3, p.size, p.size * .65);
-        ctx.restore();
+        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
       }
-
-      if (elapsed < 2.6) {
-        celebrationFrame = requestAnimationFrame(frame);
-      } else {
-        stopConfetti();
-      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalAlpha = 1;
+      if (t < 2.4) celebrationFrame = requestAnimationFrame(frame);
+      else stopConfetti();
     }
-
     celebrationFrame = requestAnimationFrame(frame);
   }
 
-  resizeCanvas();
-
-  // Winning line
-  function drawWinningLine() {
-    const result = game.result;
-    const line = $("winLine");
-
-    if (!result?.line || mode === "home") {
-      line.classList.remove("show");
-      line.removeAttribute("stroke");
-      return;
-    }
-
-    const rect = $("board").getBoundingClientRect();
-    if (!rect.width) return;
-
-    const color = result.winner === "X" ? CYAN : PINK;
-    document.documentElement.style.setProperty("--winning-color", color);
-    document.documentElement.style.setProperty("--winning-glow", color + "55");
-
-    function center(index) {
-      const box = cells[index].getBoundingClientRect();
-      return {
-        x: (box.left - rect.left + box.width / 2) / rect.width * 100,
-        y: (box.top - rect.top + box.height / 2) / rect.height * 100
-      };
-    }
-
-    const start = center(result.line[0]);
-    const end = center(result.line[2]);
-    line.setAttribute("x1", start.x);
-    line.setAttribute("y1", start.y);
-    line.setAttribute("x2", end.x);
-    line.setAttribute("y2", end.y);
-    line.setAttribute("stroke", color);
-    line.style.color = color;
-    line.classList.add("show");
-  }
-
   window.addEventListener("resize", () => {
-    resizeCanvas();
+    if (celebrationFrame) resizeCanvas();
     drawWinningLine();
   });
 
-  // UI helpers
-  function message(text = "") {
-    $("message").textContent = text;
+  // ------------------------------------------------------------
+  // Winning line, measured from the real cell positions
+  // ------------------------------------------------------------
+  function drawWinningLine() {
+    const result = game.result;
+    const lines = [$("winLine"), $("winLineGlow")];
+    if (!result?.line || mode === "home") {
+      lines.forEach(l => l.classList.remove("show"));
+      return;
+    }
+    const rect = $("board").getBoundingClientRect();
+    if (!rect.width) return;
+    const center = index => {
+      const b = cells[index].getBoundingClientRect();
+      return {
+        x: (b.left - rect.left + b.width / 2) / rect.width * 100,
+        y: (b.top - rect.top + b.height / 2) / rect.height * 100
+      };
+    };
+    const a = center(result.line[0]);
+    const b = center(result.line[2]);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ext = 9;
+    for (const l of lines) {
+      l.setAttribute("x1", a.x - dx / len * ext);
+      l.setAttribute("y1", a.y - dy / len * ext);
+      l.setAttribute("x2", b.x + dx / len * ext);
+      l.setAttribute("y2", b.y + dy / len * ext);
+      l.classList.add("show");
+    }
   }
 
+  // ------------------------------------------------------------
+  // Network and lobby state
+  // ------------------------------------------------------------
   function updateNetwork() {
     const connected = Boolean(socket?.connected);
     $("networkDot").classList.toggle("connected", connected);
-    $("networkText").textContent = connected ? "Online" : "Offline";
-    $("quick").disabled = !connected || joining;
-    $("create").disabled = !connected || joining;
-    $("joinToggle").disabled = !connected || joining;
-    $("joinForm").querySelector("button").disabled = !connected || joining;
+    $("networkText").textContent = connected ? "Online" : socket ? "Offline" : "Offline mode";
+    // Without a server at all (static preview), keep the buttons tappable so they can explain why.
+    const blocked = (socket && !connected) || joining;
+    for (const id of ["quick", "create", "joinToggle"]) $(id).disabled = blocked;
+    $("joinForm").querySelector("button").disabled = blocked;
     $("ai").disabled = joining;
     $("local").disabled = joining;
   }
@@ -369,76 +371,157 @@
     version++;
     moveRequest++;
     clearTimeout(aiTimer);
+    clearTimeout(sheetTimer);
     aiThinking = false;
     pendingMove = false;
     stopConfetti();
   }
 
+  // ------------------------------------------------------------
+  // Result sheet
+  // ------------------------------------------------------------
+  const sheet = $("speedResult");
+  const scrim = $("sheetScrim");
+  let sheetOpen = false;
+
+  function openSheet() {
+    if (!game.result || mode === "home") return;
+    sheetOpen = true;
+    sheet.hidden = false;
+    scrim.hidden = false;
+    sheet.style.transform = "";
+    void sheet.offsetWidth;
+    sheet.classList.add("open");
+    scrim.classList.add("open");
+    setTimeout(() => SpeedUI.playBars(), 60);
+    updateSheetButtons();
+  }
+
+  function closeSheet(instant = false) {
+    if (!sheetOpen && sheet.hidden) return;
+    sheetOpen = false;
+    sheet.classList.remove("open");
+    scrim.classList.remove("open");
+    sheet.style.transform = "";
+    const hide = () => { if (!sheetOpen) { sheet.hidden = true; scrim.hidden = true; } };
+    if (instant || reducedMotion) hide();
+    else setTimeout(hide, 460);
+  }
+
+  scrim.addEventListener("click", () => closeSheet());
+
+  // Drag the sheet down to peek at the board
+  let dragY = null;
+  sheet.addEventListener("pointerdown", event => {
+    if (event.target.closest("button")) return;
+    dragY = event.clientY;
+    sheet.classList.add("dragging");
+    sheet.setPointerCapture?.(event.pointerId);
+  });
+  sheet.addEventListener("pointermove", event => {
+    if (dragY === null) return;
+    const dy = Math.max(0, event.clientY - dragY);
+    sheet.style.transform = "translate3d(0," + dy + "px,0)";
+  });
+  const endDrag = event => {
+    if (dragY === null) return;
+    const dy = event.clientY - dragY;
+    dragY = null;
+    sheet.classList.remove("dragging");
+    if (dy > 70) closeSheet();
+    else sheet.style.transform = "";
+  };
+  sheet.addEventListener("pointerup", endDrag);
+  sheet.addEventListener("pointercancel", endDrag);
+
+  function updateSheetButtons() {
+    const next = $("sheetNext");
+    if (mode === "online") {
+      const requested = rematch.includes(mySymbol);
+      const rivalWants = rematch.length && !requested;
+      next.disabled = requested;
+      next.textContent = requested ? "Waiting for rival" : rivalWants ? "Accept rematch" : "Rematch";
+    } else {
+      next.disabled = false;
+      next.textContent = "Next round";
+    }
+  }
+
+  // ------------------------------------------------------------
+  // Rendering
+  // ------------------------------------------------------------
+  function names() {
+    if (mode === "local") return { X: "Player 1", O: "Player 2" };
+    if (mode === "ai") return { X: "You", O: "Computer" };
+    return { X: mySymbol === "X" ? "You" : "Rival", O: mySymbol === "O" ? "You" : "Rival" };
+  }
+
   function statusText() {
     if (mode === "online" && !ready) {
-      return quickRoom ? "Finding an opponent..." : "Waiting for your friend...";
+      return quickRoom ? "Looking for a player…" : "Waiting for your friend to join…";
     }
-
+    const n = names();
     if (game.result) {
       const { winner, reason } = game.result;
-      const tag = reason === "speed" ? " on speed! ⚡" : reason === "timeout" ? " (timeout) ⏱" : "!";
-      if (mode === "local") {
-        return (winner === "X" ? "Player 1 wins" : "Player 2 wins") + tag;
-      }
-      if (mode === "ai") {
-        return (winner === "X" ? "You win" : "Computer wins") + tag;
-      }
-      return (winner === mySymbol ? "You win" : "Opponent wins") + tag;
+      const how = reason === "speed" ? " on speed" : reason === "timeout" ? " on time" : "";
+      return (n[winner] === "You" ? "You win" : n[winner] + " wins") + how;
     }
-
-    if (mode === "ai") {
-      return aiThinking || game.turn === "O" ? "Computer is thinking..." : "Your turn";
-    }
-    if (mode === "local") {
-      return game.turn === "X" ? "Player 1's turn" : "Player 2's turn";
-    }
-    if (pendingMove) return "Sending move...";
-    return game.turn === mySymbol ? "Your turn" : "Opponent's turn";
+    if (mode === "ai") return aiThinking || game.turn === "O" ? "Computer is thinking…" : "Your turn";
+    if (mode === "local") return n[game.turn] + ", your turn";
+    if (pendingMove) return "Sending your move…";
+    return game.turn === mySymbol ? "Your turn" : "Rival's turn";
   }
 
   function canPlay(index) {
-    if (mode === "home" || game.result || game.board[index] || aiThinking || pendingMove) {
-      return false;
-    }
+    if (mode === "home" || game.result || game.board[index] || aiThinking || pendingMove) return false;
     if (mode === "ai") return game.turn === "X";
-    if (mode === "online") {
-      return Boolean(socket?.connected && ready && mySymbol === game.turn);
-    }
+    if (mode === "online") return Boolean(socket?.connected && ready && mySymbol === game.turn);
     return true;
+  }
+
+  const lastScores = { X: 0, O: 0 };
+
+  function setScore(symbol) {
+    const el = $("score" + symbol);
+    const value = game.scores[symbol];
+    if (String(value) !== el.textContent) {
+      el.textContent = value;
+      if (value > lastScores[symbol]) {
+        el.classList.remove("bump");
+        void el.offsetWidth;
+        el.classList.add("bump");
+      }
+    }
+    lastScores[symbol] = value;
   }
 
   function render() {
     if (mode === "home") return;
 
-    $("scoreX").textContent = game.scores.X;
-    $("scoreO").textContent = game.scores.O;
+    setScore("X");
+    setScore("O");
     $("scoreD").textContent = game.round;
+    $("round").textContent = "Round " + game.round;
 
     SpeedUI.render(game, mode, mySymbol, ready);
 
-    $("round").textContent = "ROUND " + String(game.round).padStart(2, "0");
     $("status").textContent = statusText();
 
-    $("labelX").textContent =
-      mode === "local" ? "PLAYER 1 · X" :
-      mode === "online" && mySymbol === "O" ? "RIVAL · X" : "YOU · X";
+    const n = names();
+    $("labelX").textContent = n.X;
+    $("labelO").textContent = n.O;
 
-    $("labelO").textContent =
-      mode === "local" ? "PLAYER 2 · O" :
-      mode === "ai" ? "CPU · O" :
-      mySymbol === "O" ? "YOU · O" : "RIVAL · O";
+    const live = !game.result && (mode !== "online" || ready);
+    $("cardX").classList.toggle("active", live && game.turn === "X");
+    $("cardO").classList.toggle("active", live && game.turn === "O");
+    $("cardX").classList.toggle("idle", live && game.turn !== "X");
+    $("cardO").classList.toggle("idle", live && game.turn !== "O");
 
-    $("cardX").classList.toggle("active", !game.result && game.turn === "X");
-    $("cardO").classList.toggle("active", !game.result && game.turn === "O");
+    $("match").style.setProperty("--turn", game.turn === "X" ? ICE : ROSE);
 
-    const color = game.turn === "X" ? CYAN : PINK;
-    $("turnDot").style.color = color;
-    $("turnDot").style.background = color;
+    const winLine = game.result?.line || null;
+    const winColor = game.result?.winner === "O" ? ROSE : game.result?.reason === "speed" ? VOLT : ICE;
+    $("boardShell").style.setProperty("--wc", winColor);
 
     cells.forEach((cell, index) => {
       const value = game.board[index];
@@ -447,65 +530,91 @@
         else clearMark(index);
       }
       cell.disabled = !canPlay(index);
-      cell.classList.toggle("winner", Boolean(game.result?.line?.includes(index)));
-      cell.setAttribute("aria-label", "Cell " + (index + 1) + ", " + (value || "empty"));
+      const inLine = Boolean(winLine?.includes(index));
+      if (inLine) cell.style.setProperty("--wi", winLine.indexOf(index));
+      cell.classList.toggle("win", inLine);
+      cell.classList.toggle("dim", Boolean(winLine) && !inLine);
+      cell.setAttribute("aria-label", "Square " + (index + 1) + ", " + (value || "empty"));
     });
 
     drawWinningLine();
     $("reset").hidden = mode === "online";
 
+    const restart = $("restart");
     if (mode === "online") {
       const requested = rematch.includes(mySymbol);
-      $("restart").disabled = !game.result || requested;
-      $("restart").textContent =
-        !ready ? "Waiting for player" :
+      restart.disabled = !ready || !game.result || requested;
+      restart.textContent =
+        !ready ? "Waiting for a player" :
         !game.result ? "Match in progress" :
-        requested ? "Waiting for rematch..." : "Play Again";
+        requested ? "Waiting for rival" :
+        rematch.length ? "Accept rematch" : "Rematch";
     } else {
-      $("restart").disabled = false;
-      $("restart").textContent = game.result ? "Next Round" : "Restart Round";
+      restart.disabled = false;
+      restart.textContent = game.result ? "Next round" : "Restart round";
     }
+    if (sheetOpen) updateSheetButtons();
   }
 
   function gameFinished() {
     if (!game.result) return;
-    const winner = game.result.winner;
+    const { winner, reason } = game.result;
     const won =
       mode === "local" ||
       (mode === "ai" && winner === "X") ||
       (mode === "online" && winner === mySymbol);
 
-    if (won) {
-      playVictorySound();
-      celebrate();
-    } else {
-      tone(420, .25);
-      tone(330, .25, .12);
-      tone(260, .25, .24);
+    if (reason === "speed") {
+      cells.forEach((cell, i) => {
+        cell.style.setProperty("--wi", i);
+        cell.classList.remove("speedflash");
+        void cell.offsetWidth;
+        cell.classList.add("speedflash");
+      });
     }
+
+    if (won) {
+      reason === "speed" ? sfx.speed() : sfx.win();
+      haptic([18, 50, 18, 50, 40]);
+      setTimeout(() => celebrate(
+        winner === "X" ? [ICE, "#e9fffd", VOLT, "#20c9d6"] : [ROSE, "#fff0f8", VOLT, "#f2388f"]
+      ), reason === "classic" ? 380 : 120);
+    } else {
+      sfx.lose();
+      haptic([60, 40, 60]);
+    }
+
+    clearTimeout(sheetTimer);
+    sheetTimer = setTimeout(openSheet, reason === "classic" ? 1100 : 750);
   }
 
-  // Local & AI modes
+  // ------------------------------------------------------------
+  // Computer and pass-and-play
+  // ------------------------------------------------------------
+  function enterMatch(title) {
+    $("modeTitle").textContent = title;
+    lastScores.X = 0;
+    lastScores.O = 0;
+    $("scoreX").textContent = "0";
+    $("scoreO").textContent = "0";
+    closeSheet(true);
+    showScreen("match");
+  }
+
   function startLocal(type) {
     if (joining || mode !== "home") return;
-    unlockAudio();
     cancelPending();
-
     mode = type;
     game = XO.createGame();
     Speed.start(game, performance.now());
-
     mySymbol = null;
     roomCode = null;
     ready = true;
 
-    $("home").hidden = true;
-    $("match").hidden = false;
     $("roomPanel").hidden = true;
     $("invite").hidden = true;
     $("levels").hidden = type !== "ai";
-    $("modeTitle").textContent = type === "ai" ? "Computer Match" : "Pass & Play";
-
+    enterMatch(type === "ai" ? "Vs computer" : "Pass and play");
     message();
     render();
   }
@@ -513,9 +622,12 @@
   function restartLocal(resetScores = false) {
     if (mode !== "ai" && mode !== "local") return;
     cancelPending();
+    closeSheet();
 
     if (resetScores) {
       game = XO.createGame();
+      lastScores.X = 0;
+      lastScores.O = 0;
     } else if (game.result) {
       XO.nextRound(game, mode === "local");
     } else {
@@ -523,16 +635,17 @@
       game.result = null;
       game.turn = mode === "local" && game.round % 2 === 0 ? "O" : "X";
     }
-
+    cells.forEach((_, i) => clearMark(i));
     Speed.start(game, performance.now());
     message();
     render();
-    tone(500);
+    sfx.ui();
   }
 
   function scheduleComputer() {
     if (mode !== "ai" || game.turn !== "O" || game.result) return;
     aiThinking = true;
+    $("cardO").classList.add("thinking");
     render();
 
     const currentVersion = version;
@@ -542,17 +655,18 @@
       750 + Math.random() * 650;
 
     aiTimer = setTimeout(() => {
+      $("cardO").classList.remove("thinking");
       if (currentVersion !== version || mode !== "ai" || game.result || game.turn !== "O") return;
       const index = XO.computerMove(game.board, difficulty);
       aiThinking = false;
       if (index === null) return;
 
-      const aiDecision = Speed.move(XO, game, "O", index, performance.now());
-      if (aiDecision.accepted) {
-        playMoveSound("O");
+      const decision = Speed.move(XO, game, "O", index, performance.now());
+      if (decision.accepted) {
+        sfx.o();
         render();
         if (game.result) gameFinished();
-      } else if (aiDecision.changed) {
+      } else if (decision.changed) {
         render();
         gameFinished();
       }
@@ -570,7 +684,6 @@
 
     const symbol = game.turn;
     const decision = Speed.move(XO, game, symbol, index, performance.now());
-
     if (!decision.accepted) {
       if (decision.changed) {
         render();
@@ -579,49 +692,60 @@
       return;
     }
 
-    playMoveSound(symbol);
+    sfx[symbol === "X" ? "x" : "o"]();
+    haptic(9);
     render();
 
     if (game.result) {
       gameFinished();
       return;
     }
-
     if (mode === "ai") scheduleComputer();
   }
 
-  $("ai").onclick = () => startLocal("ai");
-  $("local").onclick = () => startLocal("local");
+  $("ai").onclick = () => { sfx.ui(); startLocal("ai"); };
+  $("local").onclick = () => { sfx.ui(); startLocal("local"); };
 
-  document.querySelectorAll("[data-level]").forEach(button => {
+  const levelButtons = [...document.querySelectorAll("[data-level]")];
+  function selectLevel(button) {
+    difficulty = button.dataset.level;
+    levelButtons.forEach((item, i) => {
+      const on = item === button;
+      item.classList.toggle("selected", on);
+      item.setAttribute("aria-checked", String(on));
+      if (on) $("levels").style.setProperty("--lv", i);
+    });
+  }
+  selectLevel(levelButtons[1]);
+  levelButtons.forEach(button => {
     button.onclick = () => {
-      if (mode !== "ai") return;
-      unlockAudio();
-      difficulty = button.dataset.level;
-      document.querySelectorAll("[data-level]").forEach(item => {
-        item.classList.toggle("selected", item === button);
-      });
+      if (mode !== "ai" || button.dataset.level === difficulty) return;
+      selectLevel(button);
+      haptic(6);
       restartLocal(true);
     };
   });
 
-  $("restart").onclick = () => {
-    unlockAudio();
+  function nextOrRematch() {
     if (mode === "online") {
       if (socket?.connected && game.result && !rematch.includes(mySymbol)) {
         socket.emit("rematch", { code: roomCode, round: game.round });
+        haptic(8);
+        sfx.ui();
       }
       return;
     }
     restartLocal(false);
-  };
+  }
 
-  $("reset").onclick = () => {
-    unlockAudio();
-    restartLocal(true);
-  };
+  $("restart").onclick = nextOrRematch;
+  $("sheetNext").onclick = nextOrRematch;
+  $("sheetHome").onclick = () => $("back").onclick();
+  $("reset").onclick = () => restartLocal(true);
 
-  // Multiplayer
+  // ------------------------------------------------------------
+  // Online play
+  // ------------------------------------------------------------
   function finishJoining() {
     joining = false;
     clearTimeout(joinTimer);
@@ -631,21 +755,19 @@
   function requestRoom(event, code) {
     if (mode !== "home" || joining) return;
     if (!socket?.connected) {
-      message("Game server is offline.");
+      message(socket ? "Not connected to the game server yet. Try again in a moment." : "Online play works when the game runs on your server. Try the computer here.", 3200);
       return;
     }
-
-    unlockAudio();
     joining = true;
     updateNetwork();
-    message("Connecting to the arena...");
+    message("Connecting…", 10000);
     socket.emit(event, code);
 
     clearTimeout(joinTimer);
     joinTimer = setTimeout(() => {
       if (!joining) return;
       finishJoining();
-      message("Connection timed out. Try again.");
+      message("Couldn't connect in time. Try again.");
       socket.disconnect();
       socket.connect();
     }, 10000);
@@ -656,6 +778,7 @@
     pendingMove = true;
     const request = ++moveRequest;
     const currentVersion = version;
+    haptic(9);
     render();
 
     socket.timeout(5000).emit(
@@ -665,7 +788,7 @@
         if (request !== moveRequest || currentVersion !== version || mode !== "online") return;
         pendingMove = false;
         if (error || !response?.ok) {
-          message(error ? "Network delay. Synchronizing..." : "Move rejected. Board refreshed.");
+          message(error ? "Slow connection. Syncing the board…" : "That move didn't count. Board refreshed.");
           if (socket.connected) socket.emit("sync");
         }
         render();
@@ -676,6 +799,7 @@
   function returnHome(text = "") {
     cancelPending();
     finishJoining();
+    closeSheet(true);
     mode = "home";
     SpeedUI.stop();
     game = XO.createGame();
@@ -685,36 +809,46 @@
     ready = false;
     rematch = [];
 
-    cells.forEach((_, idx) => clearMark(idx));
+    cells.forEach((_, i) => clearMark(i));
     $("winLine").classList.remove("show");
-    $("winLine").removeAttribute("stroke");
-    $("match").hidden = true;
-    $("home").hidden = false;
+    $("winLineGlow").classList.remove("show");
+    $("cardO").classList.remove("thinking");
+    showScreen("home");
     $("joinForm").hidden = true;
+    $("joinToggle").setAttribute("aria-expanded", "false");
     message(text);
     updateNetwork();
   }
 
   $("back").onclick = () => {
     if (mode === "online" && socket?.connected) socket.emit("leave");
+    sfx.ui();
     returnHome();
   };
 
-  $("quick").onclick = () => requestRoom("quick");
-  $("create").onclick = () => requestRoom("create");
+  $("quick").onclick = () => { sfx.ui(); requestRoom("quick"); };
+  $("create").onclick = () => { sfx.ui(); requestRoom("create"); };
 
   $("joinToggle").onclick = () => {
-    $("joinForm").hidden = !$("joinForm").hidden;
-    if (!$("joinForm").hidden) $("roomInput").focus();
+    const form = $("joinForm");
+    form.hidden = !form.hidden;
+    $("joinToggle").setAttribute("aria-expanded", String(!form.hidden));
+    if (!form.hidden) $("roomInput").focus();
   };
+
+  $("roomInput").addEventListener("input", event => {
+    const clean = event.target.value.toUpperCase().replace(/[^A-F0-9]/g, "").slice(0, 8);
+    if (clean !== event.target.value) event.target.value = clean;
+  });
 
   $("joinForm").onsubmit = event => {
     event.preventDefault();
     const code = $("roomInput").value.trim().toUpperCase();
     if (!/^[A-F0-9]{8}$/.test(code)) {
-      message("Enter a valid 8-character room code.");
+      message("Room codes are 8 letters and numbers (A–F, 0–9).");
       return;
     }
+    $("roomInput").blur();
     requestRoom("join", code);
   };
 
@@ -723,7 +857,7 @@
     socket.on("connect_error", () => { finishJoining(); updateNetwork(); });
     socket.on("disconnect", () => {
       finishJoining();
-      if (mode === "online") returnHome("Connection lost. Match ended.");
+      if (mode === "online") returnHome("Connection lost. The match ended.");
       updateNetwork();
     });
     socket.on("notice", text => { finishJoining(); message(String(text)); });
@@ -743,14 +877,12 @@
       rematch = [];
       game = XO.createGame();
 
-      $("home").hidden = true;
-      $("match").hidden = false;
       $("levels").hidden = true;
       $("invite").hidden = quickRoom;
       $("roomPanel").hidden = quickRoom;
       $("roomCode").textContent = roomCode;
-      $("modeTitle").textContent = quickRoom ? "Online Arena" : "Private Match";
-      message("You are " + mySymbol);
+      enterMatch(quickRoom ? "Online match" : "Private room");
+      message("You play " + mySymbol);
       render();
     });
 
@@ -761,28 +893,32 @@
 
       if (newRound) {
         cancelPending();
-        cells.forEach((_, idx) => clearMark(idx));
+        closeSheet();
+        cells.forEach((_, i) => clearMark(i));
       }
 
+      const wasReady = ready;
       game = state.game;
       SpeedUI.sync(state.remainingMs);
       ready = state.ready;
       rematch = state.rematch;
       pendingMove = false;
 
+      if (ready && !wasReady) {
+        $("roomPanel").hidden = true;
+        message("Player found. You play " + mySymbol);
+        haptic([10, 40, 10]);
+      }
+
       const freshResult = Boolean(game.result) && (!old.result || newRound);
 
       if (!newRound) {
-        const placed = game.board.findIndex((val, idx) => val && !old.board[idx]);
-        if (placed >= 0) playMoveSound(game.board[placed]);
+        const placed = game.board.findIndex((v, i) => v && !old.board[i]);
+        if (placed >= 0) sfx[game.board[placed] === "X" ? "x" : "o"]();
       }
 
-      if (rematch.includes(mySymbol)) {
-        message("Waiting for opponent's confirmation.");
-      } else if (rematch.length) {
-        message("Opponent wants a rematch!");
-      } else {
-        message("You are " + mySymbol);
+      if (game.result && rematch.length && !rematch.includes(mySymbol)) {
+        message("Your rival wants a rematch.");
       }
 
       render();
@@ -790,72 +926,82 @@
     });
 
     socket.on("closed", data => {
-      if (mode === "online" && data.code === roomCode) {
-        returnHome(data.reason);
-      }
+      if (mode === "online" && data.code === roomCode) returnHome(data.reason);
     });
   }
 
-  // Invite link
+  // Invite link and copy code
   $("invite").onclick = async () => {
     if (!roomCode || quickRoom) return;
     const url = new URL("/", location.origin);
     url.searchParams.set("room", roomCode);
-
     try {
       if (navigator.share) {
-        await navigator.share({
-          title: "XO Arena Pro",
-          text: "Join my Speed Clash Tic Tac Toe match!",
-          url: url.toString()
-        });
+        await navigator.share({ title: "XO Arena", text: "Play me in XO Arena. Room " + roomCode, url: url.toString() });
       } else if (navigator.clipboard) {
         await navigator.clipboard.writeText(url.toString());
-        message("Invitation link copied!");
+        message("Invite link copied");
       } else {
         message("Room code: " + roomCode);
       }
     } catch (error) {
-      if (error.name !== "AbortError") {
-        message("Share room code: " + roomCode);
-      }
+      if (error.name !== "AbortError") message("Room code: " + roomCode);
+    }
+  };
+
+  $("copyCode").onclick = async () => {
+    if (!roomCode) return;
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      message("Room code copied");
+      haptic(8);
+    } catch {
+      message("Room code: " + roomCode);
     }
   };
 
   const invite = new URLSearchParams(location.search).get("room");
   if (invite && /^[A-F0-9]{8}$/i.test(invite)) {
     $("joinForm").hidden = false;
+    $("joinToggle").setAttribute("aria-expanded", "true");
     $("roomInput").value = invite.toUpperCase();
-    message("Room invitation received. Tap JOIN.");
+    message("You've been invited. Tap Join.", 4000);
     history.replaceState({}, "", location.pathname);
   }
 
-  // Keyboard 1-9 support
+  // Keys 1–9 still work with a keyboard
   document.addEventListener("keydown", event => {
-    if (
-      event.repeat || event.ctrlKey || event.altKey || event.metaKey ||
-      event.target instanceof HTMLInputElement
-    ) return;
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target instanceof HTMLInputElement) return;
     if (mode === "home") return;
     if (/^[1-9]$/.test(event.key)) play(Number(event.key) - 1);
+    if (event.key === "Escape" && sheetOpen) closeSheet();
   });
 
-  // Local timeout checker
+  // Countdown ticks for the last five seconds of a human turn
+  SpeedUI.onWarn = (second) => {
+    const humanTurn =
+      mode === "local" ||
+      (mode === "ai" && game.turn === "X") ||
+      (mode === "online" && game.turn === mySymbol);
+    if (!humanTurn) return;
+    sfx.tick(second);
+    if (second <= 3) haptic(5);
+  };
+
+  // Local timeout check
   setInterval(() => {
     if ((mode !== "ai" && mode !== "local") || game.result || !game.speed?.active) return;
     if (Speed.timeout(game, performance.now())) {
       clearTimeout(aiTimer);
       aiThinking = false;
+      $("cardO").classList.remove("thinking");
       render();
       gameFinished();
     }
   }, 100);
 
-  // Resync online timer when returning from background tab
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && mode === "online" && socket?.connected) {
-      socket.emit("sync");
-    }
+    if (document.visibilityState === "visible" && mode === "online" && socket?.connected) socket.emit("sync");
   });
 
   updateNetwork();

@@ -2,274 +2,306 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#080a18">
-  <meta name="description" content="Play XO Arena Pro Speed Clash with friends, online players or AI.">
-  <title>XO Arena Pro — Speed Clash</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0e0a24">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="XO Arena">
+  <meta name="description" content="Tic tac toe on a 15-second clock. Play online, with a friend or against the computer.">
+  <title>XO Arena Pro</title>
+<meta name="claude:search" content="A mobile tic tac toe game on a 15-second clock. Tap a square to place your mark against the computer at three levels or pass the phone to a friend. If nobody gets three in a row, the faster player wins. Neon ice-blue X and pink O on a deep violet arena with a glowing timer ring around the board.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/engine.js"></script>
   <script defer src="/socket.io/socket.io.js"></script>
-  <script defer src="/lottie.js"></script>
   <script defer src="/speed.js"></script>
   <script defer src="/speed-ui.js"></script>
   <script defer src="/game.js"></script>
 </head>
 <body>
-  <div class="background" aria-hidden="true">
-    <div class="aurora a1"></div>
-    <div class="aurora a2"></div>
-    <div class="grid"></div>
-    <div id="stars"></div>
-  </div>
+  <!-- Shared gradients for every X and O on the page -->
+  <svg class="defs" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="gx" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#e9fffd"/>
+        <stop offset=".3" stop-color="#6ffbee"/>
+        <stop offset=".75" stop-color="#20c9d6"/>
+        <stop offset="1" stop-color="#1497b8"/>
+      </linearGradient>
+      <linearGradient id="go" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#fff0f8"/>
+        <stop offset=".3" stop-color="#ff86c0"/>
+        <stop offset=".75" stop-color="#f2388f"/>
+        <stop offset="1" stop-color="#b81d6c"/>
+      </linearGradient>
+      <linearGradient id="gv" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#fff6cc"/>
+        <stop offset=".45" stop-color="#ffd447"/>
+        <stop offset="1" stop-color="#ff9d2e"/>
+      </linearGradient>
+      <radialGradient id="glowx"><stop offset="0" stop-color="#3df5e4" stop-opacity=".55"/><stop offset="1" stop-color="#3df5e4" stop-opacity="0"/></radialGradient>
+      <radialGradient id="glowo"><stop offset="0" stop-color="#ff5aa5" stop-opacity=".55"/><stop offset="1" stop-color="#ff5aa5" stop-opacity="0"/></radialGradient>
+      <radialGradient id="glowv"><stop offset="0" stop-color="#ffcf3d" stop-opacity=".6"/><stop offset="1" stop-color="#ffcf3d" stop-opacity="0"/></radialGradient>
+      <symbol id="sx" viewBox="0 0 100 100">
+        <path d="M27 31L73 77M73 31L27 77" stroke="#06404d" stroke-width="17" stroke-linecap="round" fill="none"/>
+        <path d="M27 27L73 73M73 27L27 73" stroke="url(#gx)" stroke-width="17" stroke-linecap="round" fill="none"/>
+        <path d="M29 24L45 40M71 24L58 37" stroke="#fff" stroke-opacity=".7" stroke-width="3.2" stroke-linecap="round" fill="none"/>
+      </symbol>
+      <symbol id="so" viewBox="0 0 100 100">
+        <circle cx="50" cy="54" r="25" stroke="#5c0c34" stroke-width="16" fill="none"/>
+        <circle cx="50" cy="50" r="25" stroke="url(#go)" stroke-width="16" fill="none"/>
+        <path d="M30 37A25 25 0 0 1 55 25.5" stroke="#fff" stroke-opacity=".75" stroke-width="3.2" stroke-linecap="round" fill="none"/>
+      </symbol>
+      <symbol id="sbolt" viewBox="0 0 100 100">
+        <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="#7a3d00" transform="translate(0 4)"/>
+        <path d="M58 6L22 56h24l-8 38 40-54H52z" fill="url(#gv)"/>
+        <path d="M54 14L32 50" stroke="#fff" stroke-opacity=".8" stroke-width="3" stroke-linecap="round"/>
+      </symbol>
+    </defs>
+  </svg>
 
-  <canvas id="confetti"></canvas>
+  <div class="backdrop" aria-hidden="true"></div>
+  <canvas id="confetti" aria-hidden="true"></canvas>
 
   <main class="app">
-    <header>
-      <div class="brand">
-        <div class="brand-logo">
-          <span class="cyan">X</span>
-          <span class="pink">O</span>
-        </div>
-        <div>
-          <h1>ARENA</h1>
-          <small>SPEED CLASH</small>
-        </div>
-      </div>
-
-      <div class="header-actions">
-        <div class="network">
-          <span id="networkDot"></span>
-          <small id="networkText">Connecting</small>
-        </div>
-
-        <button id="sound" class="icon-btn" aria-label="Toggle sound" aria-pressed="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M11 5 6 9H3v6h3l5 4z"/>
-            <g id="soundWaves">
-              <path d="M15 9a4 4 0 0 1 0 6"/>
-              <path d="M18 6a8 8 0 0 1 0 12"/>
-            </g>
-            <path id="mutedIcon" hidden d="m16 9 6 6m0-6-6 6"/>
+    <!-- ======================= HOME ======================= -->
+    <section id="home" class="screen is-active" aria-label="Home">
+      <header class="topbar">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+            <use href="#sx" x="-4" y="2" width="40" height="40"/>
+            <use href="#so" x="26" y="22" width="40" height="40"/>
           </svg>
-        </button>
-      </div>
-    </header>
+        </div>
+        <div class="topbar-actions">
+          <span class="net" id="net"><i id="networkDot"></i><span id="networkText">Connecting</span></span>
+          <button id="sound" class="icon-btn" aria-label="Sound on" aria-pressed="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke-width="1.5"/>
+              <g id="soundWaves"><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18.5 6a8 8 0 0 1 0 12"/></g>
+              <path id="mutedIcon" hidden d="m16 9 6 6m0-6-6 6"/>
+            </svg>
+          </button>
+        </div>
+      </header>
 
-    <!-- HOME SCREEN -->
-    <section id="home" class="screen">
       <div class="hero">
-        <div class="hero-copy">
-          <div class="eyebrow">THE CLASSIC. REIMAGINED.</div>
-          <h2>YOUR<br><span>MOVE.</span></h2>
-          <p>Make a line. Or beat the clock.</p>
-        </div>
-
-        <svg class="hero-art" viewBox="0 0 230 190" aria-hidden="true">
+        <svg class="hero-floor" viewBox="0 0 360 220" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
           <defs>
-            <linearGradient id="ice" x1="0" y1="0" x2="1" y2="1">
-              <stop stop-color="#ddffff"/>
-              <stop offset=".35" stop-color="#54ffef"/>
-              <stop offset="1" stop-color="#0aa8c1"/>
+            <linearGradient id="floorFade" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#2b2170" stop-opacity="0"/>
+              <stop offset="1" stop-color="#2b2170" stop-opacity=".9"/>
             </linearGradient>
-            <linearGradient id="rose" x1="0" y1="0" x2="1" y2="1">
-              <stop stop-color="#ffe4f5"/>
-              <stop offset=".4" stop-color="#ff71bd"/>
-              <stop offset="1" stop-color="#c91f74"/>
-            </linearGradient>
+            <radialGradient id="spot" cx=".5" cy="0" r=".9">
+              <stop offset="0" stop-color="#8f7bff" stop-opacity=".45"/>
+              <stop offset=".55" stop-color="#5a3fd6" stop-opacity=".12"/>
+              <stop offset="1" stop-color="#5a3fd6" stop-opacity="0"/>
+            </radialGradient>
           </defs>
-          <ellipse cx="120" cy="156" rx="96" ry="19" fill="#080b22" opacity=".65"/>
-          <ellipse cx="120" cy="154" rx="80" ry="15" fill="none" stroke="#ad7aff" opacity=".35"/>
-          <g class="floating-x">
-            <g transform="translate(78 80) rotate(-16)">
-              <path d="M-32 -30L32 34M32 -30L-32 34" fill="none" stroke="#11677f" stroke-width="25" stroke-linecap="round" transform="translate(1 8)"/>
-              <path d="M-32 -32L32 32M32 -32L-32 32" fill="none" stroke="url(#ice)" stroke-width="25" stroke-linecap="round"/>
-              <path d="M-32 -37L-6 -11M32 -37L7 -12" fill="none" stroke="white" opacity=".55" stroke-width="4" stroke-linecap="round"/>
-            </g>
+          <rect width="360" height="220" fill="url(#spot)"/>
+          <path d="M-40 220L120 120H240L400 220Z" fill="url(#floorFade)"/>
+          <g stroke="#a99cff" stroke-opacity=".28" stroke-width="1.2" fill="none">
+            <path d="M120 120H240M93 137H267M60 157H300M18 183H342"/>
+            <path d="M160 120L140 220M200 120L220 220M120 120L40 220M240 120L320 220"/>
           </g>
-          <g class="floating-o">
-            <g transform="translate(161 108) rotate(16)">
-              <circle cy="8" r="36" fill="none" stroke="#972452" stroke-width="23"/>
-              <circle r="36" fill="none" stroke="url(#rose)" stroke-width="23"/>
-              <path d="M-33 -18A38 38 0 0 1 19 -33" fill="none" stroke="#fff0f9" opacity=".75" stroke-width="4" stroke-linecap="round"/>
-            </g>
-          </g>
-          <g fill="#ffffff">
-            <path d="M163 14l3 9 9 3-9 3-3 9-3-9-9-3 9-3z"/>
-            <path d="M25 117l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/>
-            <circle cx="202" cy="57" r="2"/>
-            <circle cx="117" cy="22" r="2"/>
+          <ellipse cx="180" cy="196" rx="120" ry="10" fill="#000" opacity=".35"/>
+        </svg>
+        <div class="hero-piece hero-x" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="58" fill="url(#glowx)"/><use href="#sx" x="10" y="10" width="100" height="100"/></svg>
+        </div>
+        <div class="hero-piece hero-o" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="58" fill="url(#glowo)"/><use href="#so" x="10" y="10" width="100" height="100"/></svg>
+        </div>
+        <div class="hero-piece hero-bolt" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="56" fill="url(#glowv)"/><use href="#sbolt" x="22" y="18" width="76" height="76"/></svg>
+        </div>
+        <svg class="hero-streaks" viewBox="0 0 360 220" aria-hidden="true">
+          <g stroke-linecap="round" fill="none">
+            <path d="M22 70H88" stroke="#3df5e4" stroke-opacity=".5" stroke-width="3"/>
+            <path d="M40 86H96" stroke="#3df5e4" stroke-opacity=".25" stroke-width="2"/>
+            <path d="M270 150H338" stroke="#ff5aa5" stroke-opacity=".5" stroke-width="3"/>
+            <path d="M282 166H330" stroke="#ff5aa5" stroke-opacity=".25" stroke-width="2"/>
           </g>
         </svg>
       </div>
 
-      <div class="platform-stats">
-        <div>
-          <strong id="activeUsers">--</strong>
-          <small>CONNECTED</small>
-        </div>
-        <div>
-          <strong id="totalMatches">--</strong>
-          <small>MATCHES</small>
-        </div>
-        <div>
-          <strong id="totalSpeed">--</strong>
-          <small>SPEED WINS</small>
-        </div>
+      <div class="title-block">
+        <h1>XO Arena</h1>
+        <p>Tic tac toe on a 15-second clock. No line at the end? The faster player wins.</p>
       </div>
 
-      <div class="section-label">
-        <span>ONLINE ARENA</span>
-        <span class="live-label">LIVE</span>
-      </div>
-
-      <button id="quick" class="primary quick">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <circle cx="12" cy="12" r="10"/>
-          <path d="M2 12h20M12 2a15 15 0 0 1 0 20a15 15 0 0 1 0-20"/>
-        </svg>
-        <span>
-          <strong>Play Online</strong>
-          <small>Find a random opponent</small>
-        </span>
-        <b>→</b>
-      </button>
-
-      <div class="room-buttons">
-        <button id="create" class="secondary">
-          <span class="cyan">＋</span>
-          Create Room
+      <div class="lobby">
+        <button id="quick" class="btn btn-hero">
+          <span class="btn-hero-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/></svg>
+          </span>
+          <span class="btn-text">
+            <strong>Play online</strong>
+            <small>Match with a random player</small>
+          </span>
+          <span class="btn-hero-arrow" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </span>
         </button>
-        <button id="joinToggle" class="secondary">
-          <span class="pink">↗</span>
-          Join Room
-        </button>
+
+        <div class="pair">
+          <button id="create" class="btn btn-tile">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            Create room
+          </button>
+          <button id="joinToggle" class="btn btn-tile" aria-expanded="false" aria-controls="joinForm">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+            Join with code
+          </button>
+        </div>
+
+        <form id="joinForm" class="join" hidden>
+          <input id="roomInput" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" placeholder="8-letter room code" maxlength="8" aria-label="Room code" required>
+          <button type="submit" class="btn btn-join">Join</button>
+        </form>
+
+        <h2 class="group-title">On this phone</h2>
+        <div class="pair pair-offline">
+          <button id="ai" class="btn btn-mode btn-mode-ai">
+            <span class="mode-art" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><rect x="8" y="12" width="32" height="26" rx="9" fill="#1f5c66"/><rect x="8" y="10" width="32" height="26" rx="9" fill="url(#gx)"/><circle cx="18" cy="23" r="3.6" fill="#0e0a24"/><circle cx="30" cy="23" r="3.6" fill="#0e0a24"/><path d="M24 10V5" stroke="#6ffbee" stroke-width="3" stroke-linecap="round"/><circle cx="24" cy="4.5" r="2.8" fill="#e9fffd"/><path d="M19 30h10" stroke="#0e0a24" stroke-width="2.6" stroke-linecap="round"/></svg>
+            </span>
+            <strong>Play the computer</strong>
+            <small>Easy to unbeatable</small>
+          </button>
+          <button id="local" class="btn btn-mode btn-mode-local">
+            <span class="mode-art" aria-hidden="true">
+              <svg viewBox="0 0 48 48"><use href="#sx" x="0" y="6" width="28" height="28"/><use href="#so" x="20" y="14" width="28" height="28"/></svg>
+            </span>
+            <strong>Pass and play</strong>
+            <small>Two players, one phone</small>
+          </button>
+        </div>
+
+        <div class="stats" id="platformStats" hidden>
+          <div><strong id="activeUsers">--</strong><small>online now</small></div>
+          <div><strong id="totalMatches">--</strong><small>matches played</small></div>
+          <div><strong id="totalSpeed">--</strong><small>won on speed</small></div>
+        </div>
       </div>
-
-      <form id="joinForm" hidden>
-        <input id="roomInput" autocomplete="off" placeholder="ROOM CODE" maxlength="8" aria-label="Room code" required>
-        <button type="submit">JOIN</button>
-      </form>
-
-      <div class="section-label">
-        <span>PLAY OFFLINE</span>
-      </div>
-
-      <button id="ai" class="option">
-        <span class="option-icon">AI</span>
-        <span>
-          <strong>Play with AI</strong>
-          <small>Challenge the computer</small>
-        </span>
-        <b>›</b>
-      </button>
-
-      <button id="local" class="option">
-        <span class="option-icon friend">2P</span>
-        <span>
-          <strong>Pass &amp; Play</strong>
-          <small>Two players on one device</small>
-        </span>
-        <b>›</b>
-      </button>
     </section>
 
-    <!-- GAME SCREEN -->
-    <section id="match" class="screen" hidden>
-      <div class="match-header">
-        <button id="back" class="icon-btn" aria-label="Return home">←</button>
-        <div>
-          <h3 id="modeTitle">Match</h3>
-          <small id="round">ROUND 01</small>
+    <!-- ======================= MATCH ======================= -->
+    <section id="match" class="screen" aria-label="Match" hidden>
+      <header class="match-bar">
+        <button id="back" class="icon-btn" aria-label="Leave match">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="match-title">
+          <h2 id="modeTitle">Match</h2>
+          <small id="round">Round 1</small>
         </div>
-        <button id="invite" class="small-btn" hidden>Invite</button>
-      </div>
+        <button id="invite" class="chip-btn" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M8.2 10.8l7.6-4.4M8.2 13.2l7.6 4.4"/></svg>
+          Invite
+        </button>
+        <button id="reset" class="icon-btn" aria-label="Reset scores">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v5h5"/></svg>
+        </button>
+      </header>
 
       <div id="roomPanel" class="room-panel" hidden>
-        <small>PRIVATE ROOM</small>
+        <span>Room code</span>
         <strong id="roomCode"></strong>
+        <button id="copyCode" class="chip-btn chip-quiet">Copy</button>
       </div>
 
-      <div id="levels" class="levels" hidden>
-        <button data-level="easy">Easy</button>
-        <button data-level="medium" class="selected">Medium</button>
-        <button data-level="hard">Impossible</button>
+      <div id="levels" class="levels" role="radiogroup" aria-label="Computer level" hidden>
+        <i class="levels-pill" aria-hidden="true"></i>
+        <button data-level="easy" role="radio" aria-checked="false">Easy</button>
+        <button data-level="medium" role="radio" aria-checked="true" class="selected">Medium</button>
+        <button data-level="hard" role="radio" aria-checked="false">Unbeatable</button>
       </div>
 
-      <div class="scores">
-        <div class="score" id="cardX">
-          <small id="labelX">YOU · X</small>
-          <strong id="scoreX" class="cyan">0</strong>
-        </div>
-        <div class="score">
-          <small>ROUND</small>
-          <strong id="scoreD">1</strong>
-        </div>
-        <div class="score" id="cardO">
-          <small id="labelO">CPU · O</small>
-          <strong id="scoreO" class="pink">0</strong>
-        </div>
-      </div>
-
-      <div class="turn" aria-live="polite">
-        <span id="turnDot"></span>
-        <span id="status">Your turn</span>
-      </div>
-
-      <div class="speed-panel">
-        <div class="speed-row">
-          <span>⚡ TURN CLOCK</span>
-          <strong id="speedClock">15.00s</strong>
-        </div>
-        <div class="speed-track">
-          <div id="speedProgress"></div>
-        </div>
-        <div class="speed-averages">
-          <div>
-            <small>X · AVG</small>
-            <strong id="avgX">--</strong>
+      <div class="plates">
+        <div class="plate plate-x" id="cardX">
+          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#sx"/></svg>
+          <div class="plate-info">
+            <small id="labelX">You</small>
+            <span class="plate-avg">avg <b id="avgX">--</b></span>
           </div>
-          <div class="speed-center">VS</div>
-          <div>
-            <small>O · AVG</small>
-            <strong id="avgO">--</strong>
-          </div>
+          <strong id="scoreX" class="plate-score">0</strong>
         </div>
+        <div class="plate plate-o" id="cardO">
+          <strong id="scoreO" class="plate-score">0</strong>
+          <div class="plate-info">
+            <small id="labelO">Computer</small>
+            <span class="plate-avg">avg <b id="avgO">--</b></span>
+          </div>
+          <svg class="plate-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#so"/></svg>
+        </div>
+        <span class="plate-vs" id="scoreD" aria-label="Round">1</span>
       </div>
 
-      <div class="board-shell">
-        <div id="board" class="board">
-          <svg class="win-layer" viewBox="0 0 100 100" aria-hidden="true">
-            <line id="winLine" pathLength="1"/>
+      <p class="turn" aria-live="polite"><i id="turnDot"></i><span id="status">Your turn</span></p>
+
+      <div class="stage">
+        <div class="board-shell" id="boardShell">
+          <svg class="ring" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <path class="ring-track" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
+            <path class="ring-bar" id="speedProgress" pathLength="1" d="M50 1.2H90.8A8 8 0 0 1 98.8 9.2V90.8A8 8 0 0 1 90.8 98.8H9.2A8 8 0 0 1 1.2 90.8V9.2A8 8 0 0 1 9.2 1.2Z"/>
           </svg>
+          <div id="board" class="board" role="grid" aria-label="Board">
+            <svg class="win-layer" viewBox="0 0 100 100" aria-hidden="true">
+              <line id="winLineGlow" pathLength="1"/>
+              <line id="winLine" pathLength="1"/>
+            </svg>
+          </div>
+        </div>
+        <div class="clock-row">
+          <span class="clock-label">Turn clock</span>
+          <strong id="speedClock" class="clock">15.0</strong>
+          <span class="clock-unit">sec</span>
         </div>
       </div>
 
-      <div id="speedResult" hidden>
-        <div id="victoryIcon">🏆</div>
-        <h2 id="victoryTitle"></h2>
-        <p id="victoryReason"></p>
-        <div id="timeComparison"></div>
-        <div id="moveHistory"></div>
-      </div>
-
-      <p class="rule-description">
-        Three in a row wins first. Otherwise, the faster average wins.
-      </p>
-
-      <div class="game-actions">
-        <button id="restart" class="primary">Restart Round</button>
-        <button id="reset" class="secondary" aria-label="Reset match">↻</button>
+      <div class="actions">
+        <button id="restart" class="btn btn-primary">Restart round</button>
       </div>
     </section>
 
-    <div id="message" role="status"></div>
+    <!-- ======================= RESULT SHEET ======================= -->
+    <div id="sheetScrim" class="scrim" hidden></div>
+    <section id="speedResult" class="sheet" role="dialog" aria-modal="false" aria-labelledby="victoryTitle" hidden>
+      <div class="sheet-grip" aria-hidden="true"></div>
+      <div class="sheet-badge" id="victoryBadge" aria-hidden="true">
+        <svg viewBox="0 0 120 120" id="victoryIcon"></svg>
+      </div>
+      <p id="victoryReason" class="sheet-kicker">Three in a row</p>
+      <h2 id="victoryTitle">You win</h2>
+      <p id="timeComparison" class="sheet-detail"></p>
 
-    <footer>
-      XO ARENA
-      <span>✦</span>
-      SPEED CLASH
-    </footer>
+      <div class="race" aria-label="Average time per move">
+        <div class="race-row race-x">
+          <span class="race-name">X</span>
+          <span class="race-track"><i id="raceX"></i></span>
+          <b id="raceXv">--</b>
+        </div>
+        <div class="race-row race-o">
+          <span class="race-name">O</span>
+          <span class="race-track"><i id="raceO"></i></span>
+          <b id="raceOv">--</b>
+        </div>
+      </div>
+
+      <div id="moveHistory" class="history" aria-label="Every move and its time"></div>
+
+      <div class="sheet-actions">
+        <button id="sheetHome" class="btn btn-ghost">Home</button>
+        <button id="sheetNext" class="btn btn-primary">Next round</button>
+      </div>
+    </section>
+
+    <div id="message" class="toast" role="status" aria-live="polite"></div>
   </main>
 </body>
 </html>
