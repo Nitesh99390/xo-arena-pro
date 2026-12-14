@@ -31,6 +31,21 @@ function freshness(authDate, now, maxAge) {
   return null;
 }
 
+// Telegram profile photos: https only, Telegram-owned hosts only, no
+// credentials or custom ports, at most 512 characters. Anything else -> null.
+const PHOTO_HOSTS = [/^t\.me$/, /\.t\.me$/, /\.telegram\.org$/, /\.cdn-telegram\.org$/, /\.telesco\.pe$/];
+
+function cleanPhotoUrl(value) {
+  if (typeof value !== "string" || !value || value.length > 512) return null;
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  const host = url.hostname.toLowerCase();
+  if (!PHOTO_HOSTS.some(pattern => pattern.test(host))) return null;
+  const href = url.href;
+  return href.length <= 512 ? href : null;
+}
+
 function cleanUser(user) {
   if (!user || typeof user !== "object") return null;
   const id = Number(user.id);
@@ -40,7 +55,8 @@ function cleanUser(user) {
     id: String(id),
     firstName: text(user.first_name, 64) || "",
     lastName: text(user.last_name, 64),
-    username: typeof user.username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(user.username) ? user.username : null
+    username: typeof user.username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(user.username) ? user.username : null,
+    photoUrl: cleanPhotoUrl(user.photo_url)
   };
 }
 
@@ -106,7 +122,8 @@ function verifyWidget(payload, botToken, { now = Date.now(), maxAge = MAX_AGE_SE
     id: fields.get("id"),
     first_name: fields.get("first_name"),
     last_name: fields.get("last_name"),
-    username: fields.get("username")
+    username: fields.get("username"),
+    photo_url: fields.get("photo_url")
   });
   if (!user) return { ok: false, reason: "no_user" };
   return { ok: true, user, authDate: Number(fields.get("auth_date")) };
@@ -163,6 +180,7 @@ function readCookie(header, name) {
 }
 
 module.exports = {
+  cleanPhotoUrl,
   MAX_AGE_SECONDS,
   SESSION_TTL_SECONDS,
   verifyWebApp,

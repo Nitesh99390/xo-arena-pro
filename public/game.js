@@ -176,7 +176,9 @@
       avatar: Ranks.cleanAvatar(saved?.avatar ?? Math.floor(Math.random() * Ranks.AVATARS.length)),
       token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken(),
       // Whether the player picked this name (a Telegram first name never overrides it).
-      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName))
+      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName)),
+      // Set only once the player picks: Telegram photo (true) or emoji (false).
+      usePhoto: typeof saved?.usePhoto === "boolean" ? saved.usePhoto : undefined
     };
     store.set("xo-profile", JSON.stringify(value));
     return value;
@@ -188,22 +190,55 @@
 
   function profilePayload() {
     const payload = { token: profile.token, name: profile.name, avatar: profile.avatar };
+    if (typeof profile.usePhoto === "boolean") payload.usePhoto = profile.usePhoto;
     if (TG.session) payload.session = TG.session;
     return payload;
   }
 
-  function setAvatar(el, avatar) {
-    if (avatar === "ai") {
-      el.dataset.avatar = "ai";
-      el.textContent = "🤖";
-    } else if (avatar === null || avatar === undefined) {
-      el.dataset.avatar = "6";
-      el.textContent = "❔";
-    } else {
-      const index = Ranks.cleanAvatar(avatar);
-      el.dataset.avatar = String(index);
-      el.textContent = Ranks.AVATARS[index];
+  // Telegram photo of this player (server-validated) and whether they show it.
+  let tgPhoto = { url: null, use: true };
+  const myPhoto = () => (tgPhoto.use ? tgPhoto.url : null);
+  const failedPhotos = new Set();
+
+  // The built-in emoji avatar is always rendered; a photo, when there is one,
+  // is laid over it and removes itself if it fails, so a missing, private or
+  // blocked photo falls back to the emoji with no broken-image icon. Only
+  // touches the DOM when something changed (it runs on every render).
+  function setAvatar(el, avatar, photoUrl) {
+    let key;
+    let emoji;
+    if (avatar === "ai") { key = "ai"; emoji = "🤖"; }
+    else if (avatar === null || avatar === undefined) { key = "6"; emoji = "❔"; }
+    else { const index = Ranks.cleanAvatar(avatar); key = String(index); emoji = Ranks.AVATARS[index]; }
+    if (el.dataset.avatar !== key) el.dataset.avatar = key;
+
+    let text = el.firstChild && el.firstChild.nodeType === 3 ? el.firstChild : null;
+    if (!text) { el.textContent = ""; text = document.createTextNode(""); el.appendChild(text); }
+    if (text.data !== emoji) text.data = emoji;
+
+    const url = typeof photoUrl === "string" && /^https:\/\//.test(photoUrl) && !failedPhotos.has(photoUrl) ? photoUrl : null;
+    let img = el.querySelector("img");
+    if (!url) {
+      if (img) img.remove();
+      return;
     }
+    if (img && img.dataset.src === url) return;
+    if (!img) {
+      img = document.createElement("img");
+      img.alt = "";
+      img.className = "avatar-photo";
+      img.decoding = "async";
+      img.loading = "lazy";
+      img.draggable = false;
+      img.referrerPolicy = "no-referrer";
+      img.setAttribute("referrerpolicy", "no-referrer");
+      el.appendChild(img);
+    }
+    img.classList.remove("is-loaded");
+    img.onload = () => img.classList.add("is-loaded");
+    img.onerror = () => { failedPhotos.add(url); img.remove(); };
+    img.dataset.src = url;
+    img.src = url;
   }
 
   function setRank(el, tierId) {
@@ -215,7 +250,7 @@
 
   function updateHome() {
     const tier = Ranks.tier(stats.trophies);
-    setAvatar($("homeAvatar"), profile.avatar);
+    setAvatar($("homeAvatar"), profile.avatar, myPhoto());
     $("homeName").textContent = profile.name;
     setRank($("homeRank"), tier.id);
     $("homeProgress").parentElement.dataset.tier = tier.id;
@@ -237,6 +272,10 @@
       bestStreak: next.bestStreak || 0
     };
     store.set("xo-stats", JSON.stringify(stats));
+    // Owner-only fields: present on our own profile, never on other players'.
+    if ("telegramPhotoUrl" in next) {
+      tgPhoto = { url: next.telegramPhotoUrl || null, use: next.usePhoto !== false };
+    }
     updateHome();
     return Ranks.tier(stats.trophies).index > before;
   }
@@ -503,18 +542,18 @@
 
   // Who sits behind each plate: name, avatar and rank tier.
   function players() {
-    const me = { name: profile.name, avatar: profile.avatar, tier: Ranks.tier(stats.trophies).id };
+    const me = { name: profile.name, avatar: profile.avatar, photoUrl: myPhoto(), tier: Ranks.tier(stats.trophies).id };
     if (mode === "ai") return { X: me, O: { name: "Computer", avatar: "ai", tier: AI_TIER[difficulty] } };
     if (mode === "local") {
       return {
-        X: { name: "Player 1", avatar: profile.avatar, tier: null },
+        X: { name: "Player 1", avatar: profile.avatar, photoUrl: myPhoto(), tier: null },
         O: { name: "Player 2", avatar: (profile.avatar + 4) % Ranks.AVATARS.length, tier: null }
       };
     }
     const seat = symbol => {
       const value = seats[symbol];
       if (!value) return { name: "Waiting…", avatar: null, tier: null };
-      return { name: value.name, avatar: value.avatar, tier: value.tier };
+      return { name: value.name, avatar: value.avatar, photoUrl: value.photoUrl || null, tier: value.tier };
     };
     return { X: seat("X"), O: seat("O") };
   }
@@ -575,7 +614,7 @@
     for (const symbol of ["X", "O"]) {
       const label = $("label" + symbol);
       if (label.textContent !== who[symbol].name) label.textContent = who[symbol].name;
-      setAvatar($("avatar" + symbol), who[symbol].avatar);
+      setAvatar($("avatar" + symbol), who[symbol].avatar, who[symbol].photoUrl);
       const dot = $("tier" + symbol);
       dot.hidden = !who[symbol].tier;
       if (who[symbol].tier) dot.dataset.tier = who[symbol].tier;
@@ -685,7 +724,7 @@
     const overlay = $("vsIntro");
     clearTimeout(introTimer);
     for (const symbol of ["X", "O"]) {
-      setAvatar($("vsAvatar" + symbol), who[symbol].avatar);
+      setAvatar($("vsAvatar" + symbol), who[symbol].avatar, who[symbol].photoUrl);
       $("vsName" + symbol).textContent = who[symbol].name;
       const badge = $("vsRank" + symbol);
       badge.hidden = !who[symbol].tier;
@@ -1231,6 +1270,31 @@
 
   // Profile editor
   let draftAvatar = profile.avatar;
+  const PHOTO = "photo";
+  const photoButton = document.createElement("button");
+  photoButton.type = "button";
+  photoButton.className = "photo-choice";
+  photoButton.setAttribute("role", "radio");
+  photoButton.setAttribute("aria-label", "Telegram photo");
+  photoButton.hidden = true;
+  const photoFace = document.createElement("span");
+  photoFace.className = "avatar";
+  const photoLabel = document.createElement("small");
+  photoLabel.textContent = "Telegram";
+  photoButton.append(photoFace, photoLabel);
+  photoButton.onclick = () => {
+    draftAvatar = PHOTO;
+    markAvatar();
+    sfx.ui();
+    haptic(6);
+  };
+  $("avatarGrid").appendChild(photoButton);
+
+  function markAvatar() {
+    photoButton.setAttribute("aria-checked", String(draftAvatar === PHOTO));
+    avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === draftAvatar)));
+  }
+
   const avatarButtons = Ranks.AVATARS.map((emoji, index) => {
     const button = document.createElement("button");
     button.type = "button";
@@ -1242,7 +1306,7 @@
     button.appendChild(face);
     button.onclick = () => {
       draftAvatar = index;
-      avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === index)));
+      markAvatar();
       sfx.ui();
       haptic(6);
     };
@@ -1253,8 +1317,10 @@
   function fillProfile() {
     const tier = Ranks.tier(stats.trophies);
     $("nameInput").value = profile.name;
-    draftAvatar = profile.avatar;
-    avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === draftAvatar)));
+    photoButton.hidden = !tgPhoto.url;
+    if (tgPhoto.url) setAvatar(photoFace, profile.avatar, tgPhoto.url);
+    draftAvatar = tgPhoto.url && tgPhoto.use ? PHOTO : profile.avatar;
+    markAvatar();
     setRank($("profileRank"), tier.id);
     $("profileProgress").parentElement.dataset.tier = tier.id;
     $("profileProgress").style.setProperty("--p", tier.progress.toFixed(3));
@@ -1281,7 +1347,12 @@
       $("nameInput").focus();
       return;
     }
-    profile = { ...profile, name, avatar: draftAvatar, custom: true };
+    const usePhoto = draftAvatar === PHOTO;
+    profile = { ...profile, name, avatar: usePhoto ? profile.avatar : draftAvatar, custom: true };
+    if (tgPhoto.url) {
+      profile.usePhoto = usePhoto;
+      tgPhoto = { ...tgPhoto, use: usePhoto };
+    }
     store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     if (socket?.connected) socket.emit("hello", profilePayload());
@@ -1302,7 +1373,7 @@
     pos.textContent = player.rank;
     const face = document.createElement("span");
     face.className = "avatar";
-    setAvatar(face, player.avatar);
+    setAvatar(face, player.avatar, player.photoUrl);
     const who = document.createElement("span");
     who.className = "who";
     const name = document.createElement("strong");
@@ -1444,6 +1515,9 @@
     await TG.logout();
     stats = { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
     store.set("xo-stats", JSON.stringify(stats));
+    tgPhoto = { url: null, use: true };
+    delete profile.usePhoto;
+    store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     fillProfile();
     // Reconnect so the server forgets the Telegram session on this socket.
@@ -1473,8 +1547,12 @@
         const data = await TG.authWebApp(guestProof());
         signedIn(data);
         // start_param comes back from the server, read from verified initData.
-        if (data.startParam) {
-          pendingRoom = data.startParam.slice(5);
+        // The bot's /start room_<CODE> button opens /?room=<CODE>: inside
+        // Telegram the player already tapped "Play", so join straight away.
+        const fromLink = invite && /^[A-F0-9]{8}$/i.test(invite) ? invite.toUpperCase() : null;
+        const room = data.startParam ? data.startParam.slice(5) : fromLink;
+        if (room) {
+          pendingRoom = room;
           joinPendingRoom();
         }
       } catch {

@@ -74,6 +74,10 @@ addColumn("matches", "mode", "TEXT NOT NULL DEFAULT 'speed'");
 addColumn("matches", "x_player", "TEXT");
 addColumn("matches", "o_player", "TEXT");
 addColumn("players", "telegram_id", "TEXT");
+// Verified Telegram photo (server-validated URL) and whether the player
+// shows it (1, the default) or one of the built-in avatars (0).
+addColumn("players", "telegram_photo_url", "TEXT");
+addColumn("players", "use_telegram_photo", "INTEGER NOT NULL DEFAULT 1");
 
 // ALTER TABLE cannot add UNIQUE, so a partial unique index enforces
 // "one player row per Telegram account" while guests keep NULL.
@@ -101,6 +105,8 @@ const statistics = db.prepare(`
 const selectPlayer = db.prepare("SELECT * FROM players WHERE id = ?");
 
 const selectByTelegram = db.prepare("SELECT * FROM players WHERE telegram_id = ?");
+const setTelegramPhoto = db.prepare("UPDATE players SET telegram_photo_url = ? WHERE id = ?");
+const setPhotoChoice = db.prepare("UPDATE players SET use_telegram_photo = ? WHERE id = ? AND use_telegram_photo != ?");
 const bindTelegram = db.prepare("UPDATE players SET telegram_id = ?, updated_at = ? WHERE id = ? AND telegram_id IS NULL");
 const deletePlayer = db.prepare("DELETE FROM players WHERE id = ? AND telegram_id IS NULL");
 const createTelegramPlayer = db.prepare(`
@@ -142,7 +148,8 @@ const updatePlayer = db.prepare(`
 
 const topPlayers = db.prepare(`
   SELECT name, avatar, trophies, wins, losses, matches, streak, best_streak,
-         best_avg_ms, speed_total_ms, speed_moves, telegram_id
+         best_avg_ms, speed_total_ms, speed_moves, telegram_id,
+         telegram_photo_url, use_telegram_photo
   FROM players
   WHERE matches > 0
   ORDER BY trophies DESC, wins DESC, COALESCE(best_avg_ms, 1e12) ASC, created_at ASC
@@ -200,19 +207,35 @@ function publicPlayer(row) {
     avgMs: avgMs === null ? null : Math.round(avgMs),
     bestAvgMs: row.best_avg_ms === null || row.best_avg_ms === undefined ? null : Math.round(row.best_avg_ms),
     tier: Ranks.tier(row.trophies).id,
-    verified: Boolean(row.telegram_id)
+    verified: Boolean(row.telegram_id),
+    photoUrl: activePhoto(row)
   };
 }
 
-function getPlayer(id) {
-  return publicPlayer(selectPlayer.get(id));
+// The photo is only ever one validated at sign-in; the player's choice
+// decides whether it is shown.
+function activePhoto(row) {
+  return row.telegram_id && row.telegram_photo_url && row.use_telegram_photo !== 0 ? row.telegram_photo_url : null;
+}
+
+// `owner` adds what only the player themself should see: their stored
+// Telegram photo even when they currently show a built-in avatar.
+function getPlayer(id, { owner = false } = {}) {
+  const row = selectPlayer.get(id);
+  const player = publicPlayer(row);
+  if (player && owner) {
+    player.telegramPhotoUrl = row.telegram_id ? row.telegram_photo_url || null : null;
+    player.usePhoto = row.use_telegram_photo !== 0;
+  }
+  return player;
 }
 
 // Keep a returning player's name/avatar fresh. Never creates rows:
 // players are created only when they finish an online match.
-function touchPlayer(id, name, avatar) {
+function touchPlayer(id, name, avatar, usePhoto) {
   renamePlayer.run(name, avatar, Date.now(), id, name, avatar);
-  return getPlayer(id);
+  if (typeof usePhoto === "boolean") setPhotoChoice.run(usePhoto ? 1 : 0, id, usePhoto ? 1 : 0);
+  return getPlayer(id, { owner: true });
 }
 
 // A guest token may only drive an unbound row. Once a guest row is bound
@@ -230,7 +253,7 @@ function telegramPlayerId(telegramId) {
 // when the caller proves a guest identity (by its secret token), fold that
 // guest's progress in. Never touches a guest row bound to another account.
 // Returns { id, player, guest: "none" | "bound" | "merged" | "skipped" }.
-function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
+function linkTelegram(telegramId, guestId, { name, avatar, rename = false, photoUrl }) {
   const tid = String(telegramId);
   if (!/^\d{1,20}$/.test(tid)) throw new Error("Invalid Telegram id");
   const now = Date.now();
@@ -271,8 +294,10 @@ function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
     if (outcome === "bound" || rename) {
       renamePlayer.run(name, avatar, now, account.id, name, avatar);
     }
+    // Every verified sign-in refreshes the photo (or clears it when absent).
+    if (photoUrl !== undefined) setTelegramPhoto.run(photoUrl || null, account.id);
     db.exec("COMMIT");
-    return { id: account.id, player: getPlayer(account.id), guest: outcome };
+    return { id: account.id, player: getPlayer(account.id, { owner: true }), guest: outcome };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
     throw error;

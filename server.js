@@ -13,6 +13,7 @@ const Speed = require("./public/speed.js");
 const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
 const Telegram = require("./telegram-auth.js");
+const TelegramBot = require("./telegram-bot.js");
 
 const PUBLIC = path.join(__dirname, "public");
 const MAX_ROOMS = 500;
@@ -116,7 +117,9 @@ function readProfile(value) {
   return {
     id: token ? crypto.createHash("sha256").update("xo-player:" + token).digest("hex") : null,
     name,
-    avatar
+    avatar,
+    // Only a choice: the photo URL itself never comes from the client.
+    usePhoto: typeof value.usePhoto === "boolean" ? value.usePhoto : undefined
   };
 }
 
@@ -172,10 +175,12 @@ function setProfile(socket, value) {
 
   socket.data.profile = profile;
   socket.data.trophies = 0;
+  socket.data.photoUrl = null;
   if (profile.id) {
     try {
-      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar);
+      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar, profile.usePhoto);
       socket.data.trophies = stored ? stored.trophies : 0;
+      socket.data.photoUrl = stored?.photoUrl || null;
       socket.emit("profile", stored ? { ...stored, telegram: publicAccount(account) } : null);
     } catch {}
   }
@@ -185,7 +190,11 @@ function setProfile(socket, value) {
   const symbol = socket.data.symbol;
   if (room && room.players[symbol] === socket.id) {
     room.profiles[symbol] = profile;
-    room.seats[symbol] = seat(socket);
+    const next = seat(socket);
+    const changed = JSON.stringify(next) !== JSON.stringify(room.seats[symbol]);
+    room.seats[symbol] = next;
+    // Let the rival see a new name, avatar or photo straight away.
+    if (changed) broadcast(room);
   }
   return profile;
 }
@@ -269,6 +278,35 @@ function sessionFromRequest(req) {
   return Telegram.verifySession(Telegram.readCookie(req.headers.cookie, SESSION_COOKIE), telegramConfig().token);
 }
 
+// ------------------------------------------------------------
+// Telegram bot webhook: /start and /play reply with a Play button.
+// The secret header is checked first, before the body is even read.
+// ------------------------------------------------------------
+async function handleWebhook(req, res) {
+  const config = telegramConfig();
+  if (!config.enabled) return sendJson(res, 404, { error: "telegram_disabled" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+  if (!TelegramBot.validSecret(req.headers["x-telegram-bot-api-secret-token"], config.token)) {
+    req.resume();
+    return sendJson(res, 403, { error: "forbidden" });
+  }
+
+  let update = null;
+  try {
+    update = await readJson(req, 256 * 1024);
+  } catch {
+    // Malformed body from a verified sender: acknowledge so Telegram does not retry forever.
+    return sendJson(res, 200, { ok: true });
+  }
+
+  const reply = TelegramBot.handleUpdate(update, { botUsername: config.username, base: TelegramBot.publicUrl() });
+  sendJson(res, 200, { ok: true });
+  if (reply) {
+    TelegramBot.callApi(config.token, "sendMessage", reply)
+      .catch(error => console.error("Telegram reply failed:", error.message));
+  }
+}
+
 async function handleAuth(req, res, pathname) {
   const config = telegramConfig();
 
@@ -310,7 +348,9 @@ async function handleAuth(req, res, pathname) {
   let linked;
   try {
     linked = Database.linkTelegram(verdict.user.id, guest?.id || null, {
-      name, avatar, rename: Boolean(Ranks.cleanName(body?.name))
+      name, avatar, rename: Boolean(Ranks.cleanName(body?.name)),
+      // From the verified payload only, already restricted to Telegram hosts.
+      photoUrl: verdict.user.photoUrl || null
     });
   } catch (error) {
     console.error("Telegram link failed:", error.message);
@@ -335,7 +375,8 @@ function seat(socket) {
     name: profile?.name || "Player",
     avatar: profile?.avatar ?? 0,
     trophies: socket.data.trophies || 0,
-    tier: Ranks.tier(socket.data.trophies || 0).id
+    tier: Ranks.tier(socket.data.trophies || 0).id,
+    photoUrl: socket.data.photoUrl || null
   };
 }
 
@@ -391,6 +432,13 @@ const server = http.createServer((req, res) => {
 
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+
+  if (pathname === "/telegram/webhook") {
+    handleWebhook(req, res).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { error: "server_error" });
+    });
+    return;
+  }
 
   if (pathname.startsWith("/auth/")) {
     handleAuth(req, res, pathname).catch(() => {
@@ -858,6 +906,15 @@ if (require.main === module) {
     console.log("XO ARENA PRO (Speed Clash) is online");
     console.log("Listening on port:", port);
     console.log("====================================");
+
+    // Non-blocking: the game is up whatever Telegram says.
+    const telegram = telegramConfig();
+    if (telegram.enabled) {
+      TelegramBot.register({ token: telegram.token, base: TelegramBot.publicUrl() })
+        .catch(error => console.error("Telegram setup failed:", error.message));
+    } else {
+      console.log("Telegram bot: disabled (set TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_USERNAME to enable)");
+    }
   });
 
   function shutdown() {

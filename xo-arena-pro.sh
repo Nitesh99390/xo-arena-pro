@@ -644,6 +644,10 @@ addColumn("matches", "mode", "TEXT NOT NULL DEFAULT 'speed'");
 addColumn("matches", "x_player", "TEXT");
 addColumn("matches", "o_player", "TEXT");
 addColumn("players", "telegram_id", "TEXT");
+// Verified Telegram photo (server-validated URL) and whether the player
+// shows it (1, the default) or one of the built-in avatars (0).
+addColumn("players", "telegram_photo_url", "TEXT");
+addColumn("players", "use_telegram_photo", "INTEGER NOT NULL DEFAULT 1");
 
 // ALTER TABLE cannot add UNIQUE, so a partial unique index enforces
 // "one player row per Telegram account" while guests keep NULL.
@@ -671,6 +675,8 @@ const statistics = db.prepare(`
 const selectPlayer = db.prepare("SELECT * FROM players WHERE id = ?");
 
 const selectByTelegram = db.prepare("SELECT * FROM players WHERE telegram_id = ?");
+const setTelegramPhoto = db.prepare("UPDATE players SET telegram_photo_url = ? WHERE id = ?");
+const setPhotoChoice = db.prepare("UPDATE players SET use_telegram_photo = ? WHERE id = ? AND use_telegram_photo != ?");
 const bindTelegram = db.prepare("UPDATE players SET telegram_id = ?, updated_at = ? WHERE id = ? AND telegram_id IS NULL");
 const deletePlayer = db.prepare("DELETE FROM players WHERE id = ? AND telegram_id IS NULL");
 const createTelegramPlayer = db.prepare(`
@@ -712,7 +718,8 @@ const updatePlayer = db.prepare(`
 
 const topPlayers = db.prepare(`
   SELECT name, avatar, trophies, wins, losses, matches, streak, best_streak,
-         best_avg_ms, speed_total_ms, speed_moves, telegram_id
+         best_avg_ms, speed_total_ms, speed_moves, telegram_id,
+         telegram_photo_url, use_telegram_photo
   FROM players
   WHERE matches > 0
   ORDER BY trophies DESC, wins DESC, COALESCE(best_avg_ms, 1e12) ASC, created_at ASC
@@ -770,19 +777,35 @@ function publicPlayer(row) {
     avgMs: avgMs === null ? null : Math.round(avgMs),
     bestAvgMs: row.best_avg_ms === null || row.best_avg_ms === undefined ? null : Math.round(row.best_avg_ms),
     tier: Ranks.tier(row.trophies).id,
-    verified: Boolean(row.telegram_id)
+    verified: Boolean(row.telegram_id),
+    photoUrl: activePhoto(row)
   };
 }
 
-function getPlayer(id) {
-  return publicPlayer(selectPlayer.get(id));
+// The photo is only ever one validated at sign-in; the player's choice
+// decides whether it is shown.
+function activePhoto(row) {
+  return row.telegram_id && row.telegram_photo_url && row.use_telegram_photo !== 0 ? row.telegram_photo_url : null;
+}
+
+// `owner` adds what only the player themself should see: their stored
+// Telegram photo even when they currently show a built-in avatar.
+function getPlayer(id, { owner = false } = {}) {
+  const row = selectPlayer.get(id);
+  const player = publicPlayer(row);
+  if (player && owner) {
+    player.telegramPhotoUrl = row.telegram_id ? row.telegram_photo_url || null : null;
+    player.usePhoto = row.use_telegram_photo !== 0;
+  }
+  return player;
 }
 
 // Keep a returning player's name/avatar fresh. Never creates rows:
 // players are created only when they finish an online match.
-function touchPlayer(id, name, avatar) {
+function touchPlayer(id, name, avatar, usePhoto) {
   renamePlayer.run(name, avatar, Date.now(), id, name, avatar);
-  return getPlayer(id);
+  if (typeof usePhoto === "boolean") setPhotoChoice.run(usePhoto ? 1 : 0, id, usePhoto ? 1 : 0);
+  return getPlayer(id, { owner: true });
 }
 
 // A guest token may only drive an unbound row. Once a guest row is bound
@@ -800,7 +823,7 @@ function telegramPlayerId(telegramId) {
 // when the caller proves a guest identity (by its secret token), fold that
 // guest's progress in. Never touches a guest row bound to another account.
 // Returns { id, player, guest: "none" | "bound" | "merged" | "skipped" }.
-function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
+function linkTelegram(telegramId, guestId, { name, avatar, rename = false, photoUrl }) {
   const tid = String(telegramId);
   if (!/^\d{1,20}$/.test(tid)) throw new Error("Invalid Telegram id");
   const now = Date.now();
@@ -841,8 +864,10 @@ function linkTelegram(telegramId, guestId, { name, avatar, rename = false }) {
     if (outcome === "bound" || rename) {
       renamePlayer.run(name, avatar, now, account.id, name, avatar);
     }
+    // Every verified sign-in refreshes the photo (or clears it when absent).
+    if (photoUrl !== undefined) setTelegramPhoto.run(photoUrl || null, account.id);
     db.exec("COMMIT");
-    return { id: account.id, player: getPlayer(account.id), guest: outcome };
+    return { id: account.id, player: getPlayer(account.id, { owner: true }), guest: outcome };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
     throw error;
@@ -1035,6 +1060,7 @@ const Speed = require("./public/speed.js");
 const Ranks = require("./public/ranks.js");
 const Database = require("./database.js");
 const Telegram = require("./telegram-auth.js");
+const TelegramBot = require("./telegram-bot.js");
 
 const PUBLIC = path.join(__dirname, "public");
 const MAX_ROOMS = 500;
@@ -1138,7 +1164,9 @@ function readProfile(value) {
   return {
     id: token ? crypto.createHash("sha256").update("xo-player:" + token).digest("hex") : null,
     name,
-    avatar
+    avatar,
+    // Only a choice: the photo URL itself never comes from the client.
+    usePhoto: typeof value.usePhoto === "boolean" ? value.usePhoto : undefined
   };
 }
 
@@ -1194,10 +1222,12 @@ function setProfile(socket, value) {
 
   socket.data.profile = profile;
   socket.data.trophies = 0;
+  socket.data.photoUrl = null;
   if (profile.id) {
     try {
-      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar);
+      const stored = Database.touchPlayer(profile.id, profile.name, profile.avatar, profile.usePhoto);
       socket.data.trophies = stored ? stored.trophies : 0;
+      socket.data.photoUrl = stored?.photoUrl || null;
       socket.emit("profile", stored ? { ...stored, telegram: publicAccount(account) } : null);
     } catch {}
   }
@@ -1207,7 +1237,11 @@ function setProfile(socket, value) {
   const symbol = socket.data.symbol;
   if (room && room.players[symbol] === socket.id) {
     room.profiles[symbol] = profile;
-    room.seats[symbol] = seat(socket);
+    const next = seat(socket);
+    const changed = JSON.stringify(next) !== JSON.stringify(room.seats[symbol]);
+    room.seats[symbol] = next;
+    // Let the rival see a new name, avatar or photo straight away.
+    if (changed) broadcast(room);
   }
   return profile;
 }
@@ -1291,6 +1325,35 @@ function sessionFromRequest(req) {
   return Telegram.verifySession(Telegram.readCookie(req.headers.cookie, SESSION_COOKIE), telegramConfig().token);
 }
 
+// ------------------------------------------------------------
+// Telegram bot webhook: /start and /play reply with a Play button.
+// The secret header is checked first, before the body is even read.
+// ------------------------------------------------------------
+async function handleWebhook(req, res) {
+  const config = telegramConfig();
+  if (!config.enabled) return sendJson(res, 404, { error: "telegram_disabled" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "method_not_allowed" });
+  if (!TelegramBot.validSecret(req.headers["x-telegram-bot-api-secret-token"], config.token)) {
+    req.resume();
+    return sendJson(res, 403, { error: "forbidden" });
+  }
+
+  let update = null;
+  try {
+    update = await readJson(req, 256 * 1024);
+  } catch {
+    // Malformed body from a verified sender: acknowledge so Telegram does not retry forever.
+    return sendJson(res, 200, { ok: true });
+  }
+
+  const reply = TelegramBot.handleUpdate(update, { botUsername: config.username, base: TelegramBot.publicUrl() });
+  sendJson(res, 200, { ok: true });
+  if (reply) {
+    TelegramBot.callApi(config.token, "sendMessage", reply)
+      .catch(error => console.error("Telegram reply failed:", error.message));
+  }
+}
+
 async function handleAuth(req, res, pathname) {
   const config = telegramConfig();
 
@@ -1332,7 +1395,9 @@ async function handleAuth(req, res, pathname) {
   let linked;
   try {
     linked = Database.linkTelegram(verdict.user.id, guest?.id || null, {
-      name, avatar, rename: Boolean(Ranks.cleanName(body?.name))
+      name, avatar, rename: Boolean(Ranks.cleanName(body?.name)),
+      // From the verified payload only, already restricted to Telegram hosts.
+      photoUrl: verdict.user.photoUrl || null
     });
   } catch (error) {
     console.error("Telegram link failed:", error.message);
@@ -1357,7 +1422,8 @@ function seat(socket) {
     name: profile?.name || "Player",
     avatar: profile?.avatar ?? 0,
     trophies: socket.data.trophies || 0,
-    tier: Ranks.tier(socket.data.trophies || 0).id
+    tier: Ranks.tier(socket.data.trophies || 0).id,
+    photoUrl: socket.data.photoUrl || null
   };
 }
 
@@ -1413,6 +1479,13 @@ const server = http.createServer((req, res) => {
 
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+
+  if (pathname === "/telegram/webhook") {
+    handleWebhook(req, res).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, { error: "server_error" });
+    });
+    return;
+  }
 
   if (pathname.startsWith("/auth/")) {
     handleAuth(req, res, pathname).catch(() => {
@@ -1880,6 +1953,15 @@ if (require.main === module) {
     console.log("XO ARENA PRO (Speed Clash) is online");
     console.log("Listening on port:", port);
     console.log("====================================");
+
+    // Non-blocking: the game is up whatever Telegram says.
+    const telegram = telegramConfig();
+    if (telegram.enabled) {
+      TelegramBot.register({ token: telegram.token, base: TelegramBot.publicUrl() })
+        .catch(error => console.error("Telegram setup failed:", error.message));
+    } else {
+      console.log("Telegram bot: disabled (set TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_USERNAME to enable)");
+    }
   });
 
   function shutdown() {
@@ -3108,6 +3190,25 @@ svg { display: block; }
 .avatar[data-avatar="4"] { --av: #d99a1e; } .avatar[data-avatar="5"] { --av: #8a5a3a; }
 .avatar[data-avatar="6"] { --av: #2d2d48; } .avatar[data-avatar="7"] { --av: #d14a9a; }
 .avatar[data-avatar="ai"] { --av: #1f5c66; }
+/* Telegram photo laid over the emoji; it fades in once loaded and removes
+   itself on error, so the emoji underneath is the fallback. */
+.avatar { position: relative; overflow: hidden; }
+.avatar-photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity .2s ease;
+  pointer-events: none;
+  user-select: none;
+}
+.avatar-photo.is-loaded { opacity: 1; }
+.avatar-grid .photo-choice { position: relative; gap: 2px; }
+.avatar-grid .photo-choice small { font-size: 10px; font-weight: 700; letter-spacing: .04em; color: #7cc8ff; }
+.avatar-grid .photo-choice[hidden] { display: none; }
 .avatar-lg { width: 46px; height: 46px; font-size: 26px; }
 .avatar-xl { width: 92px; height: 92px; font-size: 52px; box-shadow: inset 0 -4px 0 rgba(0,0,0,.25), 0 0 0 4px rgba(255,255,255,.16), 0 14px 30px rgba(0,0,0,.45); }
 
@@ -3844,7 +3945,9 @@ cat > public/game.js <<'GAME'
       avatar: Ranks.cleanAvatar(saved?.avatar ?? Math.floor(Math.random() * Ranks.AVATARS.length)),
       token: typeof saved?.token === "string" && /^[a-f0-9]{48}$/.test(saved.token) ? saved.token : randomToken(),
       // Whether the player picked this name (a Telegram first name never overrides it).
-      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName))
+      custom: typeof saved?.custom === "boolean" ? saved.custom : Boolean(savedName && !generated.test(savedName)),
+      // Set only once the player picks: Telegram photo (true) or emoji (false).
+      usePhoto: typeof saved?.usePhoto === "boolean" ? saved.usePhoto : undefined
     };
     store.set("xo-profile", JSON.stringify(value));
     return value;
@@ -3856,22 +3959,55 @@ cat > public/game.js <<'GAME'
 
   function profilePayload() {
     const payload = { token: profile.token, name: profile.name, avatar: profile.avatar };
+    if (typeof profile.usePhoto === "boolean") payload.usePhoto = profile.usePhoto;
     if (TG.session) payload.session = TG.session;
     return payload;
   }
 
-  function setAvatar(el, avatar) {
-    if (avatar === "ai") {
-      el.dataset.avatar = "ai";
-      el.textContent = "🤖";
-    } else if (avatar === null || avatar === undefined) {
-      el.dataset.avatar = "6";
-      el.textContent = "❔";
-    } else {
-      const index = Ranks.cleanAvatar(avatar);
-      el.dataset.avatar = String(index);
-      el.textContent = Ranks.AVATARS[index];
+  // Telegram photo of this player (server-validated) and whether they show it.
+  let tgPhoto = { url: null, use: true };
+  const myPhoto = () => (tgPhoto.use ? tgPhoto.url : null);
+  const failedPhotos = new Set();
+
+  // The built-in emoji avatar is always rendered; a photo, when there is one,
+  // is laid over it and removes itself if it fails, so a missing, private or
+  // blocked photo falls back to the emoji with no broken-image icon. Only
+  // touches the DOM when something changed (it runs on every render).
+  function setAvatar(el, avatar, photoUrl) {
+    let key;
+    let emoji;
+    if (avatar === "ai") { key = "ai"; emoji = "🤖"; }
+    else if (avatar === null || avatar === undefined) { key = "6"; emoji = "❔"; }
+    else { const index = Ranks.cleanAvatar(avatar); key = String(index); emoji = Ranks.AVATARS[index]; }
+    if (el.dataset.avatar !== key) el.dataset.avatar = key;
+
+    let text = el.firstChild && el.firstChild.nodeType === 3 ? el.firstChild : null;
+    if (!text) { el.textContent = ""; text = document.createTextNode(""); el.appendChild(text); }
+    if (text.data !== emoji) text.data = emoji;
+
+    const url = typeof photoUrl === "string" && /^https:\/\//.test(photoUrl) && !failedPhotos.has(photoUrl) ? photoUrl : null;
+    let img = el.querySelector("img");
+    if (!url) {
+      if (img) img.remove();
+      return;
     }
+    if (img && img.dataset.src === url) return;
+    if (!img) {
+      img = document.createElement("img");
+      img.alt = "";
+      img.className = "avatar-photo";
+      img.decoding = "async";
+      img.loading = "lazy";
+      img.draggable = false;
+      img.referrerPolicy = "no-referrer";
+      img.setAttribute("referrerpolicy", "no-referrer");
+      el.appendChild(img);
+    }
+    img.classList.remove("is-loaded");
+    img.onload = () => img.classList.add("is-loaded");
+    img.onerror = () => { failedPhotos.add(url); img.remove(); };
+    img.dataset.src = url;
+    img.src = url;
   }
 
   function setRank(el, tierId) {
@@ -3883,7 +4019,7 @@ cat > public/game.js <<'GAME'
 
   function updateHome() {
     const tier = Ranks.tier(stats.trophies);
-    setAvatar($("homeAvatar"), profile.avatar);
+    setAvatar($("homeAvatar"), profile.avatar, myPhoto());
     $("homeName").textContent = profile.name;
     setRank($("homeRank"), tier.id);
     $("homeProgress").parentElement.dataset.tier = tier.id;
@@ -3905,6 +4041,10 @@ cat > public/game.js <<'GAME'
       bestStreak: next.bestStreak || 0
     };
     store.set("xo-stats", JSON.stringify(stats));
+    // Owner-only fields: present on our own profile, never on other players'.
+    if ("telegramPhotoUrl" in next) {
+      tgPhoto = { url: next.telegramPhotoUrl || null, use: next.usePhoto !== false };
+    }
     updateHome();
     return Ranks.tier(stats.trophies).index > before;
   }
@@ -4171,18 +4311,18 @@ cat > public/game.js <<'GAME'
 
   // Who sits behind each plate: name, avatar and rank tier.
   function players() {
-    const me = { name: profile.name, avatar: profile.avatar, tier: Ranks.tier(stats.trophies).id };
+    const me = { name: profile.name, avatar: profile.avatar, photoUrl: myPhoto(), tier: Ranks.tier(stats.trophies).id };
     if (mode === "ai") return { X: me, O: { name: "Computer", avatar: "ai", tier: AI_TIER[difficulty] } };
     if (mode === "local") {
       return {
-        X: { name: "Player 1", avatar: profile.avatar, tier: null },
+        X: { name: "Player 1", avatar: profile.avatar, photoUrl: myPhoto(), tier: null },
         O: { name: "Player 2", avatar: (profile.avatar + 4) % Ranks.AVATARS.length, tier: null }
       };
     }
     const seat = symbol => {
       const value = seats[symbol];
       if (!value) return { name: "Waiting…", avatar: null, tier: null };
-      return { name: value.name, avatar: value.avatar, tier: value.tier };
+      return { name: value.name, avatar: value.avatar, photoUrl: value.photoUrl || null, tier: value.tier };
     };
     return { X: seat("X"), O: seat("O") };
   }
@@ -4243,7 +4383,7 @@ cat > public/game.js <<'GAME'
     for (const symbol of ["X", "O"]) {
       const label = $("label" + symbol);
       if (label.textContent !== who[symbol].name) label.textContent = who[symbol].name;
-      setAvatar($("avatar" + symbol), who[symbol].avatar);
+      setAvatar($("avatar" + symbol), who[symbol].avatar, who[symbol].photoUrl);
       const dot = $("tier" + symbol);
       dot.hidden = !who[symbol].tier;
       if (who[symbol].tier) dot.dataset.tier = who[symbol].tier;
@@ -4353,7 +4493,7 @@ cat > public/game.js <<'GAME'
     const overlay = $("vsIntro");
     clearTimeout(introTimer);
     for (const symbol of ["X", "O"]) {
-      setAvatar($("vsAvatar" + symbol), who[symbol].avatar);
+      setAvatar($("vsAvatar" + symbol), who[symbol].avatar, who[symbol].photoUrl);
       $("vsName" + symbol).textContent = who[symbol].name;
       const badge = $("vsRank" + symbol);
       badge.hidden = !who[symbol].tier;
@@ -4899,6 +5039,31 @@ cat > public/game.js <<'GAME'
 
   // Profile editor
   let draftAvatar = profile.avatar;
+  const PHOTO = "photo";
+  const photoButton = document.createElement("button");
+  photoButton.type = "button";
+  photoButton.className = "photo-choice";
+  photoButton.setAttribute("role", "radio");
+  photoButton.setAttribute("aria-label", "Telegram photo");
+  photoButton.hidden = true;
+  const photoFace = document.createElement("span");
+  photoFace.className = "avatar";
+  const photoLabel = document.createElement("small");
+  photoLabel.textContent = "Telegram";
+  photoButton.append(photoFace, photoLabel);
+  photoButton.onclick = () => {
+    draftAvatar = PHOTO;
+    markAvatar();
+    sfx.ui();
+    haptic(6);
+  };
+  $("avatarGrid").appendChild(photoButton);
+
+  function markAvatar() {
+    photoButton.setAttribute("aria-checked", String(draftAvatar === PHOTO));
+    avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === draftAvatar)));
+  }
+
   const avatarButtons = Ranks.AVATARS.map((emoji, index) => {
     const button = document.createElement("button");
     button.type = "button";
@@ -4910,7 +5075,7 @@ cat > public/game.js <<'GAME'
     button.appendChild(face);
     button.onclick = () => {
       draftAvatar = index;
-      avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === index)));
+      markAvatar();
       sfx.ui();
       haptic(6);
     };
@@ -4921,8 +5086,10 @@ cat > public/game.js <<'GAME'
   function fillProfile() {
     const tier = Ranks.tier(stats.trophies);
     $("nameInput").value = profile.name;
-    draftAvatar = profile.avatar;
-    avatarButtons.forEach((b, i) => b.setAttribute("aria-checked", String(i === draftAvatar)));
+    photoButton.hidden = !tgPhoto.url;
+    if (tgPhoto.url) setAvatar(photoFace, profile.avatar, tgPhoto.url);
+    draftAvatar = tgPhoto.url && tgPhoto.use ? PHOTO : profile.avatar;
+    markAvatar();
     setRank($("profileRank"), tier.id);
     $("profileProgress").parentElement.dataset.tier = tier.id;
     $("profileProgress").style.setProperty("--p", tier.progress.toFixed(3));
@@ -4949,7 +5116,12 @@ cat > public/game.js <<'GAME'
       $("nameInput").focus();
       return;
     }
-    profile = { ...profile, name, avatar: draftAvatar, custom: true };
+    const usePhoto = draftAvatar === PHOTO;
+    profile = { ...profile, name, avatar: usePhoto ? profile.avatar : draftAvatar, custom: true };
+    if (tgPhoto.url) {
+      profile.usePhoto = usePhoto;
+      tgPhoto = { ...tgPhoto, use: usePhoto };
+    }
     store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     if (socket?.connected) socket.emit("hello", profilePayload());
@@ -4970,7 +5142,7 @@ cat > public/game.js <<'GAME'
     pos.textContent = player.rank;
     const face = document.createElement("span");
     face.className = "avatar";
-    setAvatar(face, player.avatar);
+    setAvatar(face, player.avatar, player.photoUrl);
     const who = document.createElement("span");
     who.className = "who";
     const name = document.createElement("strong");
@@ -5112,6 +5284,9 @@ cat > public/game.js <<'GAME'
     await TG.logout();
     stats = { trophies: 0, wins: 0, losses: 0, streak: 0, bestStreak: 0 };
     store.set("xo-stats", JSON.stringify(stats));
+    tgPhoto = { url: null, use: true };
+    delete profile.usePhoto;
+    store.set("xo-profile", JSON.stringify(profile));
     updateHome();
     fillProfile();
     // Reconnect so the server forgets the Telegram session on this socket.
@@ -5141,8 +5316,12 @@ cat > public/game.js <<'GAME'
         const data = await TG.authWebApp(guestProof());
         signedIn(data);
         // start_param comes back from the server, read from verified initData.
-        if (data.startParam) {
-          pendingRoom = data.startParam.slice(5);
+        // The bot's /start room_<CODE> button opens /?room=<CODE>: inside
+        // Telegram the player already tapped "Play", so join straight away.
+        const fromLink = invite && /^[A-F0-9]{8}$/i.test(invite) ? invite.toUpperCase() : null;
+        const room = data.startParam ? data.startParam.slice(5) : fromLink;
+        if (room) {
+          pendingRoom = room;
           joinPendingRoom();
         }
       } catch {
@@ -5158,6 +5337,176 @@ cat > public/game.js <<'GAME'
   updateNetwork();
 })();
 GAME
+
+cat > telegram-bot.js <<'TELEGRAM_BOT_JS'
+"use strict";
+
+// Minimal Telegram bot: /start and /play answer with a Web App button.
+// Zero dependencies (native fetch + node:crypto). The bot token only ever
+// appears in the Bot API URL; it is never logged or sent anywhere else.
+
+const crypto = require("node:crypto");
+
+const API = "https://api.telegram.org/bot";
+const DEFAULT_PUBLIC_URL = "https://game.novelxplin.in";
+
+// Deterministic webhook secret: same token -> same secret on every restart.
+// 64 hex chars fit setWebhook's secret_token rules (1-256 of A-Za-z0-9_-).
+function webhookSecret(botToken) {
+  return crypto.createHmac("sha256", String(botToken)).update("xo-arena-webhook-v1").digest("hex");
+}
+
+// Constant-time header check. A missing or malformed header fails closed.
+function validSecret(header, botToken) {
+  if (!botToken || typeof header !== "string") return false;
+  const expected = Buffer.from(webhookSecret(botToken));
+  const provided = Buffer.from(header);
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+
+function publicUrl(value = process.env.PUBLIC_URL) {
+  try {
+    const url = new URL(String(value || DEFAULT_PUBLIC_URL).trim());
+    if (url.protocol !== "https:" || url.username || url.password) throw new Error("https only");
+    url.hash = "";
+    url.search = "";
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    return DEFAULT_PUBLIC_URL;
+  }
+}
+
+// "/start", "/start room_ABCDEF12", "/play", "/start@ThisBot ..." -> command.
+// Commands addressed to another bot, or anything else, return null.
+function parseCommand(text, botUsername) {
+  if (typeof text !== "string" || text.length > 256) return null;
+  const match = text.trim().match(/^\/(start|play)(?:@([A-Za-z0-9_]{5,32}))?(?:\s+(\S+))?\s*$/);
+  if (!match) return null;
+  if (match[2] && (!botUsername || match[2].toLowerCase() !== botUsername.toLowerCase())) return null;
+  const arg = match[3] || "";
+  const room = /^room_[A-F0-9]{8}$/i.test(arg) ? arg.slice(5).toUpperCase() : null;
+  return { command: match[1], room };
+}
+
+// The reply contains only our own text: nothing the user typed is echoed,
+// so the message cannot be made to read as something the bot did not say.
+function welcome(chatId, base, room) {
+  const url = room ? base + "/?room=" + room : base;
+  const lines = [
+    "🎮 Welcome to XO Arena Pro!",
+    "",
+    "⚡ Speed Clash: tic tac toe on a 15-second clock. No line? The faster player wins.",
+    "∞ Infinity Mode: only your last 3 marks stay on the board. No draws, ever.",
+    "",
+    room ? "You've been invited to room " + room + ". Tap below to join." : "Tap below to play online, vs the computer, or with a friend."
+  ];
+  return {
+    chat_id: chatId,
+    text: lines.join("\n"),
+    link_preview_options: { is_disabled: true },
+    reply_markup: { inline_keyboard: [[{ text: "🎮 Play XO Arena", web_app: { url } }]] }
+  };
+}
+
+// Bot API call. Errors are reduced to a method name and Telegram's own
+// description, so a URL (and with it the token) can never reach a log line.
+async function callApi(botToken, method, body, { timeout = 8000 } = {}) {
+  let response;
+  try {
+    response = await fetch(API + botToken + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout)
+    });
+  } catch (error) {
+    throw new Error(method + " failed: " + (error?.name === "TimeoutError" ? "timeout" : "network error"));
+  }
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok || !data?.ok) {
+    const description = typeof data?.description === "string" ? data.description.slice(0, 200) : "HTTP " + response.status;
+    throw new Error(method + " failed: " + description.split(botToken).join("<token>"));
+  }
+  return data.result;
+}
+
+// Small guards against loops and floods on the one ungated outbound path.
+const seenUpdates = new Set();
+const chatHits = new Map();
+
+function duplicate(updateId) {
+  if (!Number.isSafeInteger(updateId)) return false;
+  if (seenUpdates.has(updateId)) return true;
+  seenUpdates.add(updateId);
+  if (seenUpdates.size > 2000) seenUpdates.delete(seenUpdates.values().next().value);
+  return false;
+}
+
+function chatAllowed(chatId, now = Date.now()) {
+  const last = chatHits.get(chatId) || 0;
+  if (now - last < 2000) return false;
+  chatHits.set(chatId, now);
+  if (chatHits.size > 5000) {
+    for (const [key, value] of chatHits) if (now - value > 60000) chatHits.delete(key);
+  }
+  return true;
+}
+
+// Decide what (if anything) to send for one update. Pure apart from the
+// flood guards, so tests can call it directly.
+function handleUpdate(update, { botUsername, base }) {
+  if (!update || typeof update !== "object") return null;
+  if (duplicate(update.update_id)) return null;
+  const message = update.message;
+  if (!message || typeof message.text !== "string") return null;
+  const chat = message.chat;
+  const from = message.from;
+  // Private chat with a human: assert the property (chat id == sender id),
+  // not just the chat type, and never answer other bots.
+  if (!chat || !from || chat.type !== "private" || chat.id !== from.id || from.is_bot) return null;
+  const command = parseCommand(message.text, botUsername);
+  if (!command) return null;
+  if (!chatAllowed(chat.id)) return null;
+  return welcome(chat.id, base, command.room);
+}
+
+// Point Telegram at our webhook and set the chat menu button. Non-blocking
+// by design: the caller does not await it, and failures are only logged.
+async function register({ token, base, log = console }) {
+  const secret = webhookSecret(token);
+  const results = await Promise.allSettled([
+    callApi(token, "setWebhook", {
+      url: base + "/telegram/webhook",
+      secret_token: secret,
+      allowed_updates: ["message"],
+      max_connections: 20
+    }),
+    callApi(token, "setChatMenuButton", {
+      menu_button: { type: "web_app", text: "Play", web_app: { url: base } }
+    })
+  ]);
+  const [hook, menu] = results;
+  if (hook.status === "fulfilled") log.log("Telegram webhook registered:", base + "/telegram/webhook");
+  else log.error("Telegram webhook registration failed:", hook.reason.message);
+  if (menu.status === "fulfilled") log.log("Telegram menu button set: Play ->", base);
+  else log.error("Telegram menu button failed:", menu.reason.message);
+  return results.map(r => r.status === "fulfilled");
+}
+
+module.exports = {
+  DEFAULT_PUBLIC_URL,
+  webhookSecret,
+  validSecret,
+  publicUrl,
+  parseCommand,
+  welcome,
+  callApi,
+  handleUpdate,
+  register,
+  _reset() { seenUpdates.clear(); chatHits.clear(); }
+};
+TELEGRAM_BOT_JS
 
 cat > public/telegram.js <<'TELEGRAM_JS'
 (() => {
@@ -5409,6 +5758,21 @@ function freshness(authDate, now, maxAge) {
   return null;
 }
 
+// Telegram profile photos: https only, Telegram-owned hosts only, no
+// credentials or custom ports, at most 512 characters. Anything else -> null.
+const PHOTO_HOSTS = [/^t\.me$/, /\.t\.me$/, /\.telegram\.org$/, /\.cdn-telegram\.org$/, /\.telesco\.pe$/];
+
+function cleanPhotoUrl(value) {
+  if (typeof value !== "string" || !value || value.length > 512) return null;
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+  const host = url.hostname.toLowerCase();
+  if (!PHOTO_HOSTS.some(pattern => pattern.test(host))) return null;
+  const href = url.href;
+  return href.length <= 512 ? href : null;
+}
+
 function cleanUser(user) {
   if (!user || typeof user !== "object") return null;
   const id = Number(user.id);
@@ -5418,7 +5782,8 @@ function cleanUser(user) {
     id: String(id),
     firstName: text(user.first_name, 64) || "",
     lastName: text(user.last_name, 64),
-    username: typeof user.username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(user.username) ? user.username : null
+    username: typeof user.username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(user.username) ? user.username : null,
+    photoUrl: cleanPhotoUrl(user.photo_url)
   };
 }
 
@@ -5484,7 +5849,8 @@ function verifyWidget(payload, botToken, { now = Date.now(), maxAge = MAX_AGE_SE
     id: fields.get("id"),
     first_name: fields.get("first_name"),
     last_name: fields.get("last_name"),
-    username: fields.get("username")
+    username: fields.get("username"),
+    photo_url: fields.get("photo_url")
   });
   if (!user) return { ok: false, reason: "no_user" };
   return { ok: true, user, authDate: Number(fields.get("auth_date")) };
@@ -5541,6 +5907,7 @@ function readCookie(header, name) {
 }
 
 module.exports = {
+  cleanPhotoUrl,
   MAX_AGE_SECONDS,
   SESSION_TTL_SECONDS,
   verifyWebApp,
@@ -8083,7 +8450,7 @@ test("Telegram Mini App initData: valid HMAC accepted, tampering rejected", () =
   const data = miniAppData(4242, { start_param: "room_abcdef12" });
   const ok = Telegram.verifyWebApp(data, BOT_TOKEN);
   assert.equal(ok.ok, true);
-  assert.deepEqual(ok.user, { id: "4242", firstName: "Tele4242", lastName: null, username: "tele_4242" });
+  assert.deepEqual(ok.user, { id: "4242", firstName: "Tele4242", lastName: null, username: "tele_4242", photoUrl: null });
   assert.equal(ok.startParam, "room_ABCDEF12", "room deep link read from verified initData");
 
   // Change the user after signing: the HMAC no longer matches.
@@ -8352,6 +8719,285 @@ test("Same Telegram account keeps its trophies across devices", async t => {
     assert.ok(!JSON.stringify(board).includes(String(tid)), "Telegram ids are never exposed");
   });
 });
+
+// ------------------------------------------------------------
+// Telegram bot webhook (/start, /play) and startup registration
+// ------------------------------------------------------------
+const TelegramBot = require("./telegram-bot.js");
+
+// Intercepts Bot API calls; everything else (the local test server) passes through.
+function stubBotApi(t, respond = () => ({ ok: true, result: true })) {
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://api.telegram.org/")) {
+      const method = String(url).split("/").pop();
+      const body = JSON.parse(init.body);
+      calls.push({ url: String(url), method, body });
+      const reply = respond(method, body);
+      return new Response(JSON.stringify(reply), { status: reply.ok ? 200 : 400, headers: { "Content-Type": "application/json" } });
+    }
+    return realFetch(url, init);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+  return calls;
+}
+
+let nextUpdateId = 1000;
+function privateUpdate(text, { chatId = 555001, fromId = chatId, type = "private", isBot = false } = {}) {
+  return {
+    update_id: nextUpdateId++,
+    message: {
+      message_id: 1,
+      date: nowSeconds(),
+      text,
+      chat: { id: chatId, type },
+      from: { id: fromId, is_bot: isBot, first_name: "Ann" }
+    }
+  };
+}
+
+function postWebhook(base, update, secret) {
+  const headers = { "Content-Type": "application/json" };
+  if (secret !== undefined) headers["X-Telegram-Bot-Api-Secret-Token"] = secret;
+  return fetch(base + "/telegram/webhook", { method: "POST", headers, body: JSON.stringify(update) });
+}
+
+test("Bot commands parse strictly and the welcome never echoes user text", () => {
+  assert.deepEqual(TelegramBot.parseCommand("/start", BOT_NAME), { command: "start", room: null });
+  assert.deepEqual(TelegramBot.parseCommand("/play", BOT_NAME), { command: "play", room: null });
+  assert.deepEqual(TelegramBot.parseCommand("/start room_abcdef12", BOT_NAME), { command: "start", room: "ABCDEF12" });
+  assert.deepEqual(TelegramBot.parseCommand("/start@" + BOT_NAME.toLowerCase(), BOT_NAME), { command: "start", room: null });
+  assert.equal(TelegramBot.parseCommand("/start@SomeOtherBot", BOT_NAME), null, "commands for other bots are ignored");
+  assert.deepEqual(TelegramBot.parseCommand("/start room_../evil", BOT_NAME), { command: "start", room: null });
+  assert.equal(TelegramBot.parseCommand("/stats", BOT_NAME), null);
+  assert.equal(TelegramBot.parseCommand("hello /start", BOT_NAME), null);
+  assert.equal(TelegramBot.parseCommand("/start a b", BOT_NAME), null);
+
+  const reply = TelegramBot.welcome(42, "https://game.example", "ABCDEF12");
+  assert.equal(reply.chat_id, 42);
+  assert.equal(reply.parse_mode, undefined, "plain text: no markup to inject into");
+  assert.deepEqual(reply.reply_markup.inline_keyboard, [[{ text: "🎮 Play XO Arena", web_app: { url: "https://game.example/?room=ABCDEF12" } }]]);
+  assert.match(reply.text, /Speed Clash/);
+  assert.match(reply.text, /Infinity Mode/);
+
+  assert.equal(TelegramBot.publicUrl(undefined), "https://game.novelxplin.in");
+  assert.equal(TelegramBot.publicUrl("https://play.example.test/"), "https://play.example.test");
+  assert.equal(TelegramBot.publicUrl("http://insecure.example"), "https://game.novelxplin.in", "web_app buttons require https");
+  assert.equal(TelegramBot.publicUrl("not a url"), "https://game.novelxplin.in");
+
+  const secret = TelegramBot.webhookSecret(BOT_TOKEN);
+  assert.match(secret, /^[A-Za-z0-9_-]{1,256}$/, "valid setWebhook secret_token");
+  assert.equal(secret, TelegramBot.webhookSecret(BOT_TOKEN), "deterministic across restarts");
+  assert.notEqual(secret, TelegramBot.webhookSecret("999:another-bot"));
+  assert.ok(!secret.includes(BOT_TOKEN));
+});
+
+test("Webhook rejects forged updates and answers /start in private chats only", async t => {
+  const base = await start();
+  delete process.env.TELEGRAM_BOT_TOKEN;
+  delete process.env.TELEGRAM_BOT_USERNAME;
+  assert.equal((await postWebhook(base, privateUpdate("/start"), "x")).status, 404, "off without credentials");
+
+  await withTelegram(async () => {
+    TelegramBot._reset();
+    const calls = stubBotApi(t);
+    const secret = TelegramBot.webhookSecret(BOT_TOKEN);
+    const settle = () => sleep(30);
+
+    assert.equal((await postWebhook(base, privateUpdate("/start"))).status, 403, "missing header");
+    assert.equal((await postWebhook(base, privateUpdate("/start"), "wrong")).status, 403, "wrong secret");
+    assert.equal((await postWebhook(base, privateUpdate("/start"), secret.slice(0, -1) + "0")).status, 403, "near miss");
+    assert.equal((await postWebhook(base, privateUpdate("/start"), BOT_TOKEN)).status, 403, "the raw bot token is not the secret");
+    await settle();
+    assert.equal(calls.length, 0, "forged updates send nothing");
+
+    const ok = await postWebhook(base, privateUpdate("/start room_abcdef12", { chatId: 600001 }), secret);
+    assert.equal(ok.status, 200);
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "sendMessage");
+    assert.equal(calls[0].body.chat_id, 600001);
+    assert.equal(calls[0].body.reply_markup.inline_keyboard[0][0].web_app.url, "https://game.novelxplin.in/?room=ABCDEF12");
+
+    await postWebhook(base, privateUpdate("/play", { chatId: 600002 }), secret);
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].body.reply_markup.inline_keyboard[0][0].web_app.url, "https://game.novelxplin.in");
+
+    // Ignored: groups, channels-as-sender, other bots, non-text, other commands, replays.
+    const ignored = [
+      privateUpdate("/start", { chatId: -100123, fromId: 600003, type: "supergroup" }),
+      privateUpdate("/start", { chatId: -100124, fromId: 600004, type: "group" }),
+      privateUpdate("/start", { chatId: 600005, fromId: 600006 }),
+      privateUpdate("/start", { chatId: 600007, isBot: true }),
+      privateUpdate("/stats", { chatId: 600008 }),
+      { update_id: nextUpdateId++, message: { chat: { id: 600009, type: "private" }, from: { id: 600009 }, sticker: {} } },
+      { update_id: nextUpdateId++, edited_message: { text: "/start", chat: { id: 600010, type: "private" }, from: { id: 600010 } } }
+    ];
+    for (const update of ignored) assert.equal((await postWebhook(base, update, secret)).status, 200);
+    const replay = privateUpdate("/start", { chatId: 600011 });
+    await postWebhook(base, replay, secret);
+    await postWebhook(base, replay, secret);
+    await settle();
+    assert.deepEqual(calls.slice(2).map(c => c.body.chat_id), [600011], "only the first delivery of an update is answered");
+
+    // A verified but malformed body is acknowledged so Telegram stops retrying.
+    const junk = await fetch(base + "/telegram/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": secret },
+      body: "{not json"
+    });
+    assert.equal(junk.status, 200);
+    assert.ok(calls.every(c => c.url === "https://api.telegram.org/bot" + BOT_TOKEN + "/sendMessage"));
+  });
+});
+
+test("Startup registration sets the webhook and menu button and never logs the token", async t => {
+  const calls = stubBotApi(t);
+  const logs = [];
+  const log = { log: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) };
+  assert.deepEqual(await TelegramBot.register({ token: BOT_TOKEN, base: "https://game.example", log }), [true, true]);
+  const hook = calls.find(c => c.method === "setWebhook").body;
+  assert.deepEqual(hook, {
+    url: "https://game.example/telegram/webhook",
+    secret_token: TelegramBot.webhookSecret(BOT_TOKEN),
+    allowed_updates: ["message"],
+    max_connections: 20
+  });
+  assert.deepEqual(calls.find(c => c.method === "setChatMenuButton").body, {
+    menu_button: { type: "web_app", text: "Play", web_app: { url: "https://game.example" } }
+  });
+
+  // Telegram errors are logged without crashing and without the token, even
+  // if an error description were to quote it.
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, description: "Unauthorized " + BOT_TOKEN }), { status: 401 });
+  assert.deepEqual(await TelegramBot.register({ token: BOT_TOKEN, base: "https://game.example", log }), [false, false]);
+  globalThis.fetch = async () => { throw new TypeError("fetch failed: https://api.telegram.org/bot" + BOT_TOKEN + "/setWebhook"); };
+  assert.deepEqual(await TelegramBot.register({ token: BOT_TOKEN, base: "https://game.example", log }), [false, false]);
+  const all = logs.join("\n");
+  assert.match(all, /webhook registration failed/);
+  assert.ok(!all.includes(BOT_TOKEN) && !all.includes("AAFake"), "token never reaches a log line");
+});
+
+// ------------------------------------------------------------
+// Telegram profile photos
+// ------------------------------------------------------------
+test("Telegram photo URLs are restricted to Telegram's https hosts", () => {
+  const ok = [
+    "https://t.me/i/userpic/320/abc.jpg",
+    "https://cdn4.cdn-telegram.org/file/abc.jpg",
+    "https://web.telegram.org/a/x.jpg",
+    "https://x.telesco.pe/file/a.jpg"
+  ];
+  for (const url of ok) assert.equal(Telegram.cleanPhotoUrl(url), url);
+  const bad = [
+    "http://t.me/i/userpic/320/abc.jpg",
+    "https://t.me.evil.example/a.jpg",
+    "https://evilt.me/a.jpg",
+    "https://telegram.org.evil.example/a.jpg",
+    "https://telegram.org/a.jpg",
+    "https://user:pass@t.me/a.jpg",
+    "https://t.me:8443/a.jpg",
+    "javascript:alert(1)",
+    "data:image/png;base64,AAAA",
+    "https://t.me/" + "a".repeat(520),
+    42,
+    null
+  ];
+  for (const url of bad) assert.equal(Telegram.cleanPhotoUrl(url), null, String(url).slice(0, 60));
+});
+
+test("Telegram photo shows in profile, seats and leaderboard, and can be switched off", async t => {
+  const base = await start();
+  await withTelegram(async () => {
+    const photo = "https://t.me/i/userpic/320/photo-test.jpg";
+    const tid = 770077;
+    const initData = signInitData({
+      user: JSON.stringify({ id: tid, first_name: "Pic", photo_url: photo }),
+      auth_date: String(nowSeconds())
+    });
+    const login = await (await postJson(base, "/auth/telegram/webapp", { initData })).json();
+    assert.equal(login.profile.photoUrl, photo);
+    assert.equal(login.profile.telegramPhotoUrl, photo);
+    assert.equal(login.profile.usePhoto, true, "photo is the default");
+
+    // A photo on a foreign host is never stored, even inside a validly signed payload.
+    const foreign = signInitData({
+      user: JSON.stringify({ id: 770078, first_name: "Foreign", photo_url: "https://evil.example/track.png" }),
+      auth_date: String(nowSeconds())
+    });
+    assert.equal((await (await postJson(base, "/auth/telegram/webapp", { initData: foreign })).json()).profile.photoUrl, null);
+
+    // Login Widget photo is taken from the verified payload too.
+    const widget = await (await postJson(base, "/auth/telegram/widget", {
+      user: signWidget({ id: 770079, first_name: "Wid", photo_url: "https://t.me/i/userpic/320/w.jpg", auth_date: nowSeconds() })
+    })).json();
+    assert.equal(widget.profile.photoUrl, "https://t.me/i/userpic/320/w.jpg");
+
+    // The client cannot hand the server a photo URL.
+    const sockets = [];
+    t.after(() => sockets.forEach(s => s.disconnect()));
+    const open = async cookie => { const s = await socketWithCookie(base, cookie); sockets.push(s); return s; };
+    const sneaky = await open();
+    const sneakyProfile = waitFor(sneaky, "profile");
+    sneaky.emit("hello", { token: "ab".repeat(24), name: "Sneak", avatar: 1, photoUrl: "https://t.me/i/userpic/320/fake.jpg" });
+    const sneakySeen = await sneakyProfile;
+    assert.ok(!sneakySeen || sneakySeen.photoUrl === null, "a brand-new guest has no stored profile, and never a photo");
+
+    // In a room, the rival sees the photo on the seat.
+    const host = await open();
+    const rival = await open();
+    const hostHello = waitFor(host, "profile");
+    host.emit("hello", { token: "9a".repeat(24), name: "Pic", avatar: 2, session: login.session });
+    assert.equal((await hostHello).photoUrl, photo);
+    const assigned = waitFor(host, "assigned");
+    host.emit("create", { profile: { token: "9a".repeat(24), name: "Pic", avatar: 2, session: login.session } });
+    const { code } = await assigned;
+    const seen = waitFor(rival, "state", s => s.ready && s.players?.X);
+    rival.emit("join", { code, profile: { token: "8b".repeat(24), name: "Rival", avatar: 3, photoUrl: "https://t.me/i/userpic/320/fake.jpg" } });
+    const state = await seen;
+    assert.equal(state.players.X.photoUrl, photo);
+    assert.equal(state.players.O.photoUrl, null, "a client-supplied photo URL never reaches a seat");
+    assert.equal(state.players.X.telegramPhotoUrl, undefined, "owner-only fields stay private");
+
+    // Switching to a built-in avatar hides the photo for everyone but keeps it for the owner.
+    const updated = waitFor(rival, "state", s => s.players?.X && s.players.X.photoUrl === null);
+    const ownView = waitFor(host, "profile");
+    host.emit("hello", { token: "9a".repeat(24), name: "Pic", avatar: 5, session: login.session, usePhoto: false });
+    const own = await ownView;
+    assert.equal(own.photoUrl, null);
+    assert.equal(own.telegramPhotoUrl, photo, "the owner can still switch back");
+    assert.equal(own.usePhoto, false);
+    assert.equal((await updated).players.X.avatar, 5);
+
+    const back = waitFor(host, "profile");
+    host.emit("hello", { token: "9a".repeat(24), name: "Pic", avatar: 5, session: login.session, usePhoto: true });
+    assert.equal((await back).photoUrl, photo);
+
+    // Re-signing in keeps the player's choice (it does not force the photo back on).
+    const offAgain = waitFor(host, "profile");
+    host.emit("hello", { token: "9a".repeat(24), name: "Pic", avatar: 5, session: login.session, usePhoto: false });
+    await offAgain;
+    const relog = await (await postJson(base, "/auth/telegram/webapp", { initData })).json();
+    assert.equal(relog.profile.photoUrl, null);
+    assert.equal(relog.profile.usePhoto, false);
+
+    // Leaderboard entries carry the active photo only.
+    const onBoard = Database.linkTelegram("770080", null, { name: "Boardy", avatar: 1, photoUrl: "https://t.me/i/userpic/320/b.jpg" });
+    Database.record("photo-board", finishedGame("X"), {
+      X: { id: onBoard.id, name: "Boardy", avatar: 1 },
+      O: { id: "7d".repeat(32), name: "Loser", avatar: 2 }
+    });
+    const board = Database.leaderboard(25);
+    const entry = board.find(p => p.name === "Boardy");
+    assert.equal(entry.photoUrl, "https://t.me/i/userpic/320/b.jpg");
+    assert.equal(entry.telegramPhotoUrl, undefined);
+    assert.ok(board.filter(p => !p.verified).every(p => p.photoUrl === null), "guests never have photos");
+    const http = await (await fetch(base + "/leaderboard")).json();
+    assert.ok(http.players.every(p => !("telegramPhotoUrl" in p) && !("usePhoto" in p)));
+  });
+});
 TESTS
 
 # ------------------------------------------------------------
@@ -8369,12 +9015,13 @@ COPY package.json package-lock.json ./
 
 RUN npm ci --omit=dev --ignore-scripts
 
-COPY server.js database.js telegram-auth.js backup.js tests.js ./
+COPY server.js database.js telegram-auth.js telegram-bot.js backup.js tests.js ./
 COPY public ./public
 
 RUN node --check server.js \
     && node --check database.js \
     && node --check telegram-auth.js \
+    && node --check telegram-bot.js \
     && node --check backup.js \
     && node --check public/engine.js \
     && node --check public/speed.js \
@@ -8422,6 +9069,8 @@ services:
       # Optional Telegram sign-in / Mini App. Empty = guest-only (default).
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      # Public https address of the game (webhook + Play buttons).
+      PUBLIC_URL: ${PUBLIC_URL:-https://game.novelxplin.in}
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8090}:3000"
     volumes:
@@ -8480,6 +9129,7 @@ HOST_PORT=$PORT
 BIND_ADDRESS=$BIND_ADDRESS
 TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
 TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-}
+PUBLIC_URL=${PUBLIC_URL:-https://game.novelxplin.in}
 ENVFILE
 chmod 600 .env
 

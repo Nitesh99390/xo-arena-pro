@@ -48,6 +48,22 @@ Identities are verified server-side (Mini App `initData` HMAC with the
 rotating the token in BotFather signs everyone out. Guest progress is merged
 into the Telegram account only by the device that holds that guest's secret.
 
+**Bot.** With a token set, the server registers its own webhook on startup
+(`PUBLIC_URL/telegram/webhook`, default `https://game.novelxplin.in`) and sets
+the chat menu button to **Play**. `/start`, `/start room_<CODE>` and `/play` in
+a private chat reply with a **🎮 Play XO Arena** Web App button. Every webhook
+request must carry the `X-Telegram-Bot-Api-Secret-Token` that the server
+derives from the bot token; anything else gets 403. Setup results appear in
+`docker compose logs game` (the token is never logged). Groups are ignored:
+you can also turn off *Allow Groups* in @BotFather.
+
+**Photos.** The verified Telegram profile photo (only `https` URLs on
+`t.me`, `telegram.org`, `cdn-telegram.org` or `telesco.pe` hosts) is shown on
+Home, in matches, the VS intro and the leaderboard. Players can switch to a
+built-in avatar in Profile and back. A missing, private or failing photo
+falls back to the built-in avatar. If you add a Content-Security-Policy, allow
+`img-src https://t.me https://*.t.me https://*.telegram.org https://*.cdn-telegram.org https://*.telesco.pe`.
+
 ## Development
 - Tests (Node 24+ for `node:sqlite`): `DB_PATH=:memory: npm test`
 - After changing any file, regenerate the one-shot installer:

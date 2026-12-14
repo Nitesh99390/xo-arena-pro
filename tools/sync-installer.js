@@ -20,7 +20,7 @@ const REQUIRED = [
   "public/sound.js", "public/telegram.js", "public/speed-ui.js", "public/game.js", "public/sw.js",
   "public/index.html", "public/style.css", "public/manifest.webmanifest",
   "public/icon.svg", "public/icon-192.png", "public/icon-512.png",
-  "package.json", "database.js", "telegram-auth.js", "backup.js", "server.js", "tests.js",
+  "package.json", "database.js", "telegram-auth.js", "telegram-bot.js", "backup.js", "server.js", "tests.js",
   "Dockerfile", "compose.yaml", ".dockerignore"
 ];
 
