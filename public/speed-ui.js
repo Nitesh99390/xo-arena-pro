@@ -126,16 +126,9 @@
   // ---------- Result sheet content ----------
   const ICONS = {
     trophy:
-      '<circle cx="60" cy="60" r="58" fill="url(#glowv)"/>' +
-      '<path d="M38 26h44v14c0 18-9 30-22 30S38 58 38 40z" fill="#8a4a00" transform="translate(0 4)"/>' +
-      '<path d="M38 26h44v14c0 18-9 30-22 30S38 58 38 40z" fill="url(#gv)"/>' +
-      '<path d="M38 32H26c0 14 7 20 15 21M82 32h12c0 14-7 20-15 21" stroke="url(#gv)" stroke-width="6" fill="none" stroke-linecap="round"/>' +
-      '<rect x="54" y="68" width="12" height="14" fill="#e08a1e"/>' +
-      '<rect x="40" y="82" width="40" height="12" rx="4" fill="#8a4a00" transform="translate(0 3)"/>' +
-      '<rect x="40" y="82" width="40" height="12" rx="4" fill="url(#gv)"/>' +
-      '<path d="M46 32v10c0 8 3 14 8 18" stroke="#fff" stroke-opacity=".8" stroke-width="4" stroke-linecap="round" fill="none"/>',
+      '<circle cx="60" cy="60" r="58" fill="url(#glowv)"/><image href="art/trophy.webp" x="4" y="2" width="112" height="112"/>',
     bolt:
-      '<circle cx="60" cy="60" r="58" fill="url(#glowv)"/><use href="#sbolt" x="14" y="12" width="92" height="92"/>',
+      '<circle cx="60" cy="60" r="58" fill="url(#glowv)"/><image href="art/bolt.webp" x="6" y="4" width="108" height="108"/>',
     clock:
       '<circle cx="60" cy="60" r="58" fill="url(#glowv)"/>' +
       '<circle cx="60" cy="66" r="34" fill="#8a4a00"/>' +
@@ -145,9 +138,9 @@
       '<rect x="52" y="18" width="16" height="10" rx="3" fill="url(#gv)"/>' +
       '<path d="M40 44a26 26 0 0 1 14-10" stroke="#fff" stroke-opacity=".8" stroke-width="4" stroke-linecap="round" fill="none"/>',
     lose:
-      '<circle cx="60" cy="60" r="58" fill="url(#glowo)"/><use href="#so" x="18" y="18" width="84" height="84"/>',
+      '<circle cx="60" cy="60" r="58" fill="url(#glowo)"/><image href="art/o.webp" x="8" y="8" width="104" height="104"/>',
     loseX:
-      '<circle cx="60" cy="60" r="58" fill="url(#glowx)"/><use href="#sx" x="18" y="18" width="84" height="84"/>'
+      '<circle cx="60" cy="60" r="58" fill="url(#glowx)"/><image href="art/x.webp" x="8" y="8" width="104" height="104"/>'
   };
 
   function fillResult(game, mode, mySymbol) {
